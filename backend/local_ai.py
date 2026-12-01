@@ -165,7 +165,12 @@ def transcribe(args):
     model = WhisperModel(args.model, device=args.device,
                          compute_type='float16' if args.device == 'cuda' else 'int8',
                          local_files_only=True)
-    segments, info = model.transcribe(audio, language=args.language, word_timestamps=True)
+    # Silero VAD (bundled with faster-whisper) first: without it Whisper writes
+    # invented lines over music, animal sounds or game sound with no speech
+    # (measured on Big Buck Bunny: 4-6 made-up Korean/English lines in 5 min,
+    # 0 with VAD), and those lines would feed speakers, subtitles and planning.
+    # Timestamps stay on the original timeline.
+    segments, info = model.transcribe(audio, language=args.language, word_timestamps=True, vad_filter=True)
     result = []
     for s in segments:
         start, end = max(0, s.start), min(duration, s.end)
@@ -178,7 +183,8 @@ def transcribe(args):
         print(f'STT {end:.1f}/{duration:.1f}', flush=True)
     output = Path(args.output_dir) / (Path(args.audio).stem + '.json')
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps({'segments': result, 'language': info.language}, ensure_ascii=False), encoding='utf-8')
+    output.write_text(json.dumps({'segments': result, 'language': info.language, 'vad_filter': 'silero'},
+                                 ensure_ascii=False), encoding='utf-8')
 
 
 class ModelInputTooLarge(RuntimeError):

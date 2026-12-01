@@ -16,7 +16,9 @@ class ActualAudioClockTest(unittest.TestCase):
         ffmpeg = os.environ.get('AICUT_TEST_FFMPEG') or shutil.which('ffmpeg')
         if not ffmpeg:
             self.skipTest('Set AICUT_TEST_FFMPEG to run the real media regression')
-        probe = str(Path(ffmpeg).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
+        probe = Path(ffmpeg).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+        # ffmpeg and ffprobe are not always in the same folder (e.g. /usr/local/bin vs /usr/bin).
+        probe = str(probe if probe.is_file() else shutil.which('ffprobe') or probe)
         with tempfile.TemporaryDirectory() as folder:
             source, output = Path(folder)/'source.mkv', Path(folder)/'output.mp4'
             subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=s=320x180:r=30:d=7',

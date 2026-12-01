@@ -44,7 +44,9 @@ class MotionClockTest(unittest.TestCase):
                 # Only interpolation is bypassed: actual decoder, encoder and clock run.
                 with patch('backend.motion_worker.restore_batch', return_value={}):
                     restore(request, cut, report, output, lambda *args: None)
-                probe = str(Path(FFMPEG).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe'))
+                probe = Path(FFMPEG).with_name('ffprobe.exe' if os.name == 'nt' else 'ffprobe')
+                # ffmpeg and ffprobe are not always in the same folder (e.g. /usr/local/bin vs /usr/bin).
+                probe = str(probe if probe.is_file() else shutil.which('ffprobe') or probe)
                 media = json.loads(subprocess.run([probe, '-v', 'error', '-count_frames',
                     '-show_streams', '-of', 'json', str(output)], capture_output=True, check=True).stdout)
                 stream = media['streams'][0]
