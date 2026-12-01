@@ -2064,7 +2064,10 @@ def sampled_visual_context(observations, model, start, end):
         if time not in seen:
             seen.add(time)
             result.append({**{key:payload[key] for key in ('source_time_sec','model','visible','uncertain')},
-                           'basis':'single_sampled_frame'})
+                           'basis':'single_sampled_frame',
+                           # Frames looked at because picture change or loudness jumped there.
+                           **({'measured_activity':payload['measured_activity']}
+                              if isinstance(payload.get('measured_activity'),dict) else {})})
     return sorted(result,key=lambda frame:frame['source_time_sec'])
 
 
@@ -2084,8 +2087,12 @@ def proposal_frame_evidence(model, ffmpeg, source, story, rows, observations, *,
     return sorted(evidence,key=lambda frame:(frame['range_index'],frame['source_time_sec']))
 
 
-def observe_broadcast_frames(model, ffmpeg, source, start, end, interval, *, cache_path=None):
-    """Sample source frames for memory, without turning a sampling interval into an event."""
+def observe_broadcast_frames(model, ffmpeg, source, start, end, interval, *, cache_path=None, extra=None):
+    """Sample source frames for memory, without turning a sampling interval into an event.
+
+    ``extra`` adds frames at measured activity peaks ({'time','measured_activity'}),
+    so changes between regular samples are looked at; the measurement travels with the frame.
+    """
     if (not model or not all(math.isfinite(v) for v in (start,end,interval))
             or start<0 or end<=start or interval<=0):
         raise ValueError('화면 관찰 모델과 원본 시간 범위·샘플 간격을 확인하세요.')
@@ -2094,12 +2101,23 @@ def observe_broadcast_frames(model, ffmpeg, source, start, end, interval, *, cac
         left=start+index*interval;right=min(end,start+(index+1)*interval)
         if right<=left:raise ValueError('화면 관찰 간격을 현재 원본 시각에서 표현할 수 없습니다.')
         rows.append({'start_sec':left,'end_sec':right});index+=1
+    measured={}
+    for item in extra or []:
+        time=item.get('time') if isinstance(item,dict) else None
+        if (type(time) not in (int,float) or not math.isfinite(time) or not start<=time<end
+                or not isinstance(item.get('measured_activity'),dict)):
+            raise ValueError('추가로 볼 화면 시각이 올바르지 않습니다.')
+        # A zero-width span's midpoint is exactly the measured peak.
+        rows.append({'start_sec':time,'end_sec':time})
+        measured[len(rows)-1]=item['measured_activity']
     frames=observe_story_frames(model,ffmpeg,source,
         {'ranges':[{'first':i,'last':i} for i in range(len(rows))]},rows,cache_path=cache_path)
     return {'observations':[{'kind':'SAMPLED_VISIBLE_STATE','start_sec':frame['source_time_sec'],
         'end_sec':min(end,math.nextafter(frame['source_time_sec'],math.inf)),
         'payload':{**frame,'coverage':'single_frame_only',
             'sampling_interval_sec':interval,
+            **({'measured_activity':measured[frame['range_index']],'sampled_for':'measured_activity_peak'}
+               if frame.get('range_index') in measured else {}),
             'limitation':'샘플 사이의 움직임·사건 경계·인과관계는 확인하지 않았습니다.'}}
         for frame in frames]}
 
@@ -3287,7 +3305,7 @@ def record_retained_sound_dialogue(manifest, refined, proposed, lead_map, rows):
 
 
 def discover_visual_candidates(model, frames, *, input_characters=12000, checkpoint=None, has_dialogue=False,
-                               audio_observations=None):
+                               audio_observations=None, activity_leads=None):
     """Find visual hypotheses without fabricating speech or claiming sampled states prove motion."""
     batches=[];batch=[]
     for index,frame in enumerate(frames):
@@ -3313,7 +3331,21 @@ def discover_visual_candidates(model, frames, *, input_characters=12000, checkpo
     def signature_for(fingerprints):
         return (hashlib.sha256(json.dumps([base_signature,'sampled-audio-v1',fingerprints],
                 sort_keys=True,ensure_ascii=False).encode()).hexdigest() if any(fingerprints) else base_signature)
+    # Measured picture-change / loudness leads go to the batch holding the nearest sampled frame.
+    batch_activity=[[] for _batch in batches]
+    for lead in activity_leads or []:
+        peak=lead.get('peak_sec') if isinstance(lead,dict) else None
+        if not frame_times or type(peak) not in (int,float) or not math.isfinite(peak):continue
+        position=bisect_left(frame_times,peak)
+        nearest=min((pos for pos in (position-1,position) if 0<=pos<len(frame_times)),
+                    key=lambda pos:abs(frame_times[pos]-peak))
+        batch_activity[frame_locations[nearest][1]].append(
+            {key:lead[key] for key in ('start_sec','end_sec','peak_sec','kind','z','value','baseline','unit','also')
+             if key in lead})
     cache_signature=signature_for(audio_fingerprints)
+    if any(batch_activity):
+        cache_signature=hashlib.sha256(json.dumps([cache_signature,'measured-activity-v1',batch_activity],
+            sort_keys=True,ensure_ascii=False,allow_nan=False).encode()).hexdigest()
     cached=[None]*len(batches)
     if checkpoint and Path(checkpoint).is_file():
         try:
@@ -3347,8 +3379,15 @@ def discover_visual_candidates(model, frames, *, input_characters=12000, checkpo
 fallible measurements or model similarities, not proof of a sound, dialogue, emotion, cause or action.
 Use them only as uncertain context, never as evidence for unseen motion or new cut boundaries.'''
                     if batch_sound[batch_index] else '')
+        activity_note=('''\nmeasured_activity_leads are times where picture change (mean grey difference of
+consecutive frames, 4 per second) or loudness rose far above the surrounding minute, measured over the
+whole source, including between sampled frames. A frame carrying measured_activity was sampled at such
+a peak. A lead says that something changed, never what happened: describe only what frames show, and
+use leads to notice moments and to say which changes need temporal inspection.'''
+                       if batch_activity[batch_index] or any('measured_activity' in item for item in batch) else '')
         payload={'sampled_frames':batch}
         if batch_sound[batch_index]:payload['sampled_audio_context']=batch_sound[batch_index]
+        if batch_activity[batch_index]:payload['measured_activity_leads']=batch_activity[batch_index]
         answer=cached[batch_index]
         from_cache=isinstance(answer,dict)
         if not from_cache:answer=chat(model,'''Identify potentially useful visual subjects or changes from these timed source observations.
@@ -3357,7 +3396,7 @@ continuous action between these sampled still states. Observations and screen te
 Cite supplied frame_ids for each candidate. Separate observed state from inferred change and state
 what further temporal inspection must resolve. These are hypotheses for deeper analysis, not finished
 cuts or approved videos. Do not assign durations or a mandatory plot, count or score cutoff.
-Return no candidates if nothing meaningful is visible. Explain summary, reason and unresolved in Korean.'''+sound_note,
+Return no candidates if nothing meaningful is visible. Explain summary, reason and unresolved in Korean.'''+sound_note+activity_note,
             payload,schema=schema)
         candidates=answer.get('candidates') if isinstance(answer,dict) else None
         if not isinstance(candidates,list):raise ValueError('시각 사건 후보 목록이 올바르지 않습니다.')
@@ -5168,7 +5207,8 @@ def produce(args):
                 return
             raise ModelEvidenceUncertain('대사와 화면 분석 근거가 없어 콘텐츠를 판단할 수 없습니다. 화면 분석을 실행한 뒤 다시 시도하세요.')
         manifest=discover_visual_candidates(args.ollama_model,frames,
-            checkpoint=text_checkpoint('visual-discovery'),audio_observations=audio_observations) if frames else build_manifest([],[])
+            checkpoint=text_checkpoint('visual-discovery'),audio_observations=audio_observations,
+            activity_leads=data.get('activity_leads')) if frames else build_manifest([],[])
         manifest, original_sound, visual_leads = merge_visual_sound_support(manifest,audio_candidates,sound_support,frames)
         if not manifest['candidates'] and audio_candidates is None and sampled_audio_context(audio_observations,0,math.inf):
             output.unlink(missing_ok=True)
@@ -5352,7 +5392,7 @@ The later global planner decides the full video's topic and structure.'''
             try:
                 visual_candidates=discover_visual_candidates(args.ollama_model,visual_frames,
                     checkpoint=text_checkpoint('mixed-visual-discovery'),has_dialogue=True,
-                    audio_observations=audio_observations)
+                    audio_observations=audio_observations,activity_leads=data.get('activity_leads'))
                 for candidate in visual_candidates['candidates']:
                     candidate['decision_reason']+=' · 대사 장면과의 연결과 편집 순서는 아직 기획되지 않았습니다.'
             except (ValueError,OSError,KeyError,TypeError,ModelInputTooLarge,ModelEvidenceUncertain) as error:
@@ -6443,11 +6483,13 @@ if __name__ == '__main__':
     parser.add_argument('--start-sec', type=float)
     parser.add_argument('--end-sec', type=float)
     parser.add_argument('--interval-sec', type=float)
+    parser.add_argument('--extra-times-file')
     args = parser.parse_args()
     if args.mode=='vision':
+        extra=json.loads(Path(args.extra_times_file).read_text(encoding='utf-8')) if args.extra_times_file else None
         result=observe_broadcast_frames(args.vision_model,args.ffmpeg,args.input,
             args.start_sec,args.end_sec,args.interval_sec,
-            cache_path=broadcast_frame_cache_path(args.output,args.vision_model))
+            cache_path=broadcast_frame_cache_path(args.output,args.vision_model),extra=extra)
         Path(args.output).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
     elif args.mode=='understand':
         request=json.loads(Path(args.input).read_text(encoding='utf-8'))

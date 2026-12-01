@@ -16,6 +16,7 @@ from .discovery import run_content_discovery
 from .audio import run_audio_analyzer
 from .audio_provenance import audio_observation_fingerprint, builtin_audio_settings
 from .media import check_disk_capacity, probe_media, source_file_identity
+from .activity import sample_times as activity_sample_times
 from .speakers import apply_speaker_tags, assign_speakers, speaker_model_identity, speaker_request
 from .framing import apply_focus, framing_model_identity, framing_request, measure_framing
 from .model_identity import get_local_model_digest
@@ -625,6 +626,14 @@ class PipelineManager:
                 else:
                     self.database.replace_observations(project_id,"AUDIO",audio_observations)
 
+            activity_leads = []
+            if options.get('activity_analysis'):
+                activity_leads = self._measure_activity(project_id, project, media, options, audio_paths,
+                                                        runner, cancel, resume, completed)
+            elif options.get('activity_analysis') is False:
+                # Leads from an earlier run would describe a measurement the user turned off.
+                self.database.clear_activity(project_id)
+
             if options.get("vision_analysis"):
                 vision_observations = []
                 vision_executable = options.get("vision_executable")
@@ -638,14 +647,19 @@ class PipelineManager:
                     progress = self._chunk_progress(51, 58, index, len(chunks))
                     vision_signature = {'vision_version':1,'command':vision_executable,'chunk':chunk,
                                         'interval':options.get('vision_interval_sec',5.0)}
+                    extra_times = activity_sample_times(activity_leads, chunk,
+                        float(options.get('vision_interval_sec', 5.0))) if vision_executable else []
+                    if extra_times:
+                        vision_signature['activity_samples'] = extra_times
                     if vision_model_identity is not None:
                         vision_signature['model_identity'] = vision_model_identity
                     vision = self._step(
                         project_id, step, "UNDERSTANDING", progress[0], progress[1], cancel, resume, completed,
-                        lambda chunk=chunk: self._analyze_vision_chunk(
+                        lambda chunk=chunk, extra_times=extra_times: self._analyze_vision_chunk(
                             runner, project["file_path"], float(media["duration_sec"]),
                             float(options.get("vision_interval_sec", 5.0)), chunk, vision_executable,
                             artifact_root / "vision" / f"chunk-{index:06d}.json",
+                            **({'extra_times': extra_times} if extra_times else {}),
                         ),
                         input_hash=hashlib.sha256((self._hash_context.value+json.dumps(
                             vision_signature,sort_keys=True)).encode()).hexdigest(),
@@ -1009,6 +1023,7 @@ class PipelineManager:
                     'audio_discovery_observations':producer_input.get('audio_discovery_observations'),
                     'audio_discovery_exclusion_reason':producer_input.get('audio_discovery_exclusion_reason'),
                     'understanding_context_exclusion':producer_input.get('understanding_context_exclusion'),
+                    **({'activity_leads':producer_input['activity_leads']} if producer_input.get('activity_leads') else {}),
                 }, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 produced = self._step(
                     project_id, "AI_PRODUCER", "PLANNING", 88, 94, cancel, resume, completed,
@@ -1828,6 +1843,37 @@ class PipelineManager:
             raise ValueError("캘리브레이션 pipeline_options는 객체여야 합니다.")
         return {**defaults, **options, "calibration_profile_version": profile["measured_at"]}
 
+    def _measure_activity(self, project_id, project, media, options, audio_paths, runner, cancel, resume, completed):
+        """Picture-change and loudness leads over the whole source (resumable per chunk)."""
+        from .activity import VERSION as ACTIVITY_VERSION, combine, measure
+        from .environment import find_tool
+        ffmpeg = find_tool('ffmpeg')
+        if not ffmpeg:
+            raise ValueError('ffmpeg가 없어 화면 변화·소리 크기를 측정할 수 없습니다.')
+        extracted = [path for path in audio_paths if Path(path).is_file()]
+        audio_sources = ([(path, 0) for path in extracted] if extracted
+                         else [(project['file_path'], index) for index in range(int(media.get('audio_tracks') or 0))])
+        source = self._file_identity(project['file_path'])
+        duration = float(media['duration_sec'])
+        chunks = self._analysis_chunks(duration, options.get('analysis_chunk_sec'))
+        parts = []
+        for index, chunk in enumerate(chunks):
+            step = 'ACTIVITY' if len(chunks) == 1 else f'ACTIVITY_{index:06d}'
+            progress = self._chunk_progress(50, 51, index, len(chunks))
+            signature = {'version': ACTIVITY_VERSION, 'source': source, 'chunk': chunk,
+                         'audio': [[source_file_identity(path), stream] for path, stream in audio_sources]}
+            parts.append(self._step(
+                project_id, step, 'UNDERSTANDING', progress[0], progress[1], cancel, resume, completed,
+                lambda chunk=chunk: measure(ffmpeg, project['file_path'], chunk['start_sec'], chunk['end_sec'],
+                                            audio_sources=audio_sources, runner=runner),
+                input_hash=hashlib.sha256((self._hash_context.value + json.dumps(
+                    signature, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()))
+        activity = combine(parts, duration)
+        self.database.save_activity(project_id, activity, source)
+        self.database.update_status(project_id, 'UNDERSTANDING', 51,
+            f"화면 변화·소리 크기를 연속으로 재서 살펴볼 시각 {len(activity['leads'])}곳을 찾았습니다.")
+        return activity['leads']
+
     @staticmethod
     def _analysis_chunks(duration_sec: float, chunk_sec: Any) -> list[dict[str, float]]:
         if chunk_sec is None:
@@ -1856,12 +1902,14 @@ class PipelineManager:
             return self.analyze_audio(paths, duration, window_sec=window, ranges=[{**chunk, "reason": "chunk"}])
         return self.analyze_audio(paths, duration, window_sec=window)
 
-    def _analyze_vision_chunk(self, runner, source, duration, interval, chunk, executable, output_path):
+    def _analyze_vision_chunk(self, runner, source, duration, interval, chunk, executable, output_path,
+                              extra_times=None):
         if executable:
             return self._invoke(
                 self.analyze_external_vision, self._default_external_vision, runner,
                 executable, source, output_path, duration, start_sec=chunk["start_sec"],
                 end_sec=chunk["end_sec"], interval_sec=interval,
+                **({'extra_times': extra_times} if extra_times else {}),
             )
         if self._default_vision:
             return self.analyze_vision(

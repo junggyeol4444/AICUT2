@@ -588,8 +588,11 @@ function newProjectModal() {
   <label><input type="checkbox" id="broadcast-sound-enabled"> 대사 외 웃음·음악 등 소리 후보도 로컬 모델로 분석</label>
   <label>소리 확인 간격(초)<input type="number" min="0.01" step="0.1" id="broadcast-sound-window" value="5"></label>
   <label><input type="checkbox" id="broadcast-sound-download"> 모델이 없으면 선택한 모델 폴더에 다운로드 허용</label>
-  <label>기본 목록 대신 확인할 소리 설명 (선택 · 한 줄에 하나)<textarea id="broadcast-sound-labels" placeholder="비우면 말소리·웃음·박수·비명·환호·음악·효과음·게임 소리·정적 등의 기본 후보 사용"></textarea></label>
+  <label>기본 목록 대신 확인할 소리 설명 (선택 · 한 줄에 하나)<textarea id="broadcast-sound-labels" placeholder="비우면 말소리·웃음·박수·비명·환호·음악·효과음·게임 소리·폭발/총소리·불·괴물 울음·정적 등의 기본 후보 사용"></textarea></label>
   <p>실행 환경에서 선택한 모델 폴더·Python·CPU 또는 CUDA 장치를 사용합니다. 소리 점수는 후보와의 유사도이며 웃음이나 사건의 확정 결과가 아닙니다. 분석에는 시간과 저장 공간이 추가로 필요합니다.</p></details>
+  <details class="source-path-panel"><summary>말 없는 구간 · 화면 변화와 소리 크기</summary>
+  <label><input type="checkbox" id="activity-enabled" checked> 영상 전체의 화면 변화량과 소리 크기를 촘촘히 재서 갑자기 커지는 시각을 찾기</label>
+  <p>1초에 4번 작은 화면끼리의 차이와 0.25초마다 소리 크기를 재고, 주변 1분보다 크게 튀는 시각을 '살펴볼 시각'으로 남깁니다. 화면 분석 모델이 있으면 정해진 간격 사이에 있는 그 시각의 화면도 추가로 봅니다. 무슨 일이 있었는지 판단하지는 않으며, 영상 전체를 한 번 더 읽으므로 시간이 걸립니다.</p></details>
   <details class="source-path-panel"><summary>화자 구분 · 목소리 묶기</summary>
   <label><input type="checkbox" id="speaker-diarization-enabled"> 음성 인식한 대사를 목소리 기준으로 화자별로 묶기</label>
   <label>같은 화자로 볼 유사도 기준 (0~1)<input type="number" min="0.01" max="0.99" step="0.01" id="speaker-threshold" value="0.9"></label>
@@ -971,7 +974,7 @@ function bindCommon() {
     const name=path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/,'')||'새 생방송';
     const project=await mutate(()=>api.createProject({file_path:path,name,target_duration_hint:$('#duration-hint').value.trim()||'AI',channel_ref:$('#channel-ref').value.trim()||null,calibration_profile_id:$('#calibration-profile').value||null}));
     if(!project)return;
-    const run=await mutate(()=>api.runProject(project.project_id,{options:{render:true,render_output_directory:output,analysis_workspace_directory:workspace,...soundOptions,...speakerOptions,...framingOptions,editing_style_id:$('#editing-style')?.value||null}}));
+    const run=await mutate(()=>api.runProject(project.project_id,{options:{render:true,render_output_directory:output,analysis_workspace_directory:workspace,activity_analysis:Boolean($('#activity-enabled')?.checked),...soundOptions,...speakerOptions,...framingOptions,editing_style_id:$('#editing-style')?.value||null}}));
     if(!run)return;
     state.modal=null;$('#modal-root').innerHTML='';toast('프로젝트를 만들고 미디어 파싱을 시작했습니다.');
     const rows=await api.projects();state.projects=rows.map(normalizeProject);await openProject(project.project_id);

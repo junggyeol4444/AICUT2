@@ -149,7 +149,8 @@ def _remap_composed_evidence_conflicts(connection, manifest, *, include_episodes
 # schema.sql plus the column additions in ``_apply_schema``; databases made
 # before versioning report 0. Raise this and add an entry to ``MIGRATIONS``
 # for each later change.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# v2: activity_measurements table (created by schema.sql; nothing to convert).
 MIGRATIONS: dict[int, Any] = {}
 
 
@@ -603,6 +604,7 @@ class Database:
             "reviewed_editing_examples": examples,
             "production_patterns": self.list_production_patterns(),
             "episodes": episode_items,
+            **({'activity_leads': activity} if (activity := self.activity_leads(project_id)) else {}),
         }
 
     def reviewed_editing_examples(self, style, *, include_excluded=False, connection=None):
@@ -1554,6 +1556,29 @@ class Database:
             )
             if not result.rowcount:
                 raise KeyError(episode_id)
+
+    def save_activity(self, project_id: str, measurement: dict[str, Any],
+                      source_identity: dict[str, Any] | None = None) -> None:
+        """Store measured activity leads for a project, replacing earlier ones."""
+        with self.connect() as connection:
+            connection.execute(
+                'INSERT INTO activity_measurements(project_id,version,source_identity_json,leads_json,summary_json,created_at) '
+                'VALUES(?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET version=excluded.version,'
+                'source_identity_json=excluded.source_identity_json,leads_json=excluded.leads_json,'
+                'summary_json=excluded.summary_json,created_at=excluded.created_at',
+                (project_id, measurement['version'], json.dumps(source_identity or {}, ensure_ascii=False),
+                 json.dumps(measurement['leads'], ensure_ascii=False),
+                 json.dumps(measurement.get('summary', {}), ensure_ascii=False), now()))
+
+    def clear_activity(self, project_id: str) -> None:
+        with self.connect() as connection:
+            connection.execute('DELETE FROM activity_measurements WHERE project_id=?', (project_id,))
+
+    def activity_leads(self, project_id: str) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute('SELECT leads_json FROM activity_measurements WHERE project_id=?',
+                                     (project_id,)).fetchone()
+        return json.loads(row['leads_json']) if row else []
 
     def set_episode_thumbnail(self, episode_id: str, thumbnail_path: str) -> None:
         """The thumbnail the user chose for this video (used when uploading it)."""

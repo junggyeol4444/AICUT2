@@ -48,7 +48,7 @@ class DatabaseVersionTest(unittest.TestCase):
             self.assertEqual(user_version(path), SCHEMA_VERSION)
             self.assertIn('thumbnail_uploaded_at', columns(path, 'upload_jobs'))
             backup = Path(db.upgrade_backup)
-            self.assertRegex(backup.name, r'^pre-upgrade-v0-to-v1-.*\.sqlite3$')
+            self.assertRegex(backup.name, rf'^pre-upgrade-v0-to-v{SCHEMA_VERSION}-.*\.sqlite3$')
             self.assertEqual(user_version(backup), 0)
             self.assertNotIn('thumbnail_uploaded_at', columns(backup, 'upload_jobs'))
             with closing(sqlite3.connect(backup)) as connection:
@@ -69,7 +69,7 @@ class DatabaseVersionTest(unittest.TestCase):
             with patch.dict(database_module.MIGRATIONS, {1: broken}):
                 with self.assertRaisesRegex(DatabaseVersionError, '되돌렸습니다') as error:
                     Database(path, upgrade_backup_directory=Path(folder) / 'backups')
-            self.assertIn('pre-upgrade-v0-to-v1', str(error.exception))
+            self.assertIn(f'pre-upgrade-v0-to-v{SCHEMA_VERSION}', str(error.exception))
             self.assertEqual(user_version(path), 0)
             with closing(sqlite3.connect(path)) as connection:
                 self.assertEqual(connection.execute('SELECT file_path FROM projects').fetchall(), [('old-source.mp4',)])

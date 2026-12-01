@@ -381,3 +381,13 @@ CREATE TABLE IF NOT EXISTS social_upload_jobs (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- Continuous picture-change / loudness leads (backend/activity.py); one row per project.
+CREATE TABLE IF NOT EXISTS activity_measurements (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+  version TEXT NOT NULL,
+  source_identity_json TEXT NOT NULL DEFAULT '{}',
+  leads_json TEXT NOT NULL,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);

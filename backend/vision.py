@@ -15,8 +15,13 @@ class VisionAnalyzerError(RuntimeError):
 def run_vision_analyzer(
     executable: list[str], source: str | Path, output_path: str | Path, duration_sec: float, *,
     start_sec: float, end_sec: float, interval_sec: float, runner: Callable = subprocess.run,
+    extra_times: list[dict] | None = None,
 ) -> dict:
-    """Run an external vision model using the source-time observation contract."""
+    """Run an external vision model using the source-time observation contract.
+
+    ``extra_times`` are measured activity peaks ({'time', 'measured_activity'})
+    to look at in addition to the regular samples.
+    """
     if not executable or not all(isinstance(value, str) and value for value in executable):
         raise VisionAnalyzerError("비전 분석 실행 명령은 비어 있지 않은 인자 배열이어야 합니다.")
     if (not all(math.isfinite(v) for v in (start_sec,end_sec,duration_sec,interval_sec))
@@ -29,6 +34,14 @@ def run_vision_analyzer(
         *current_worker_command(executable), "--input", str(Path(source).expanduser().resolve()), "--output", str(output),
         "--start-sec", str(start_sec), "--end-sec", str(end_sec), "--interval-sec", str(interval_sec),
     ]
+    if extra_times:
+        if any(not isinstance(item, dict) or type(item.get('time')) not in (int, float)
+               or not start_sec <= item['time'] < end_sec or not isinstance(item.get('measured_activity'), dict)
+               for item in extra_times):
+            raise VisionAnalyzerError("추가로 볼 화면 시각이 분석 범위를 벗어났습니다.")
+        extra_file = output.with_suffix('.activity-samples.json')
+        extra_file.write_text(json.dumps(extra_times, ensure_ascii=False), encoding='utf-8')
+        command += ["--extra-times-file", str(extra_file)]
     result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if result.returncode:
         raise VisionAnalyzerError(result.stderr[-4000:] or "외부 비전 분석에 실패했습니다.")

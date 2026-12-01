@@ -363,6 +363,14 @@ def shorts_options(requested):
     return result
 
 
+def activity_options(requested):
+    """Continuous picture-change / loudness leads (backend/activity.py); on unless turned off."""
+    enabled = requested.get('activity_analysis', True)
+    if type(enabled) is not bool:
+        raise ValueError('화면 변화·소리 크기 연속 측정 선택값을 확인하세요.')
+    return {'activity_analysis': enabled}
+
+
 def production_options(settings, model_directory, requested, *, render_only=False):
     """Use the same selected local tools for desktop and editor MP4 production."""
     options = stt_options(settings, model_directory)
@@ -371,6 +379,7 @@ def production_options(settings, model_directory, requested, *, render_only=Fals
     if not render_only:
         options.update(broadcast_audio_options(settings, requested))
         options.update(speaker_diarization_options(settings, requested))
+        options.update(activity_options(requested))
     if 'subtitle_alignment' not in options:
         alignment = subtitle_alignment_options(settings)
         if alignment:
