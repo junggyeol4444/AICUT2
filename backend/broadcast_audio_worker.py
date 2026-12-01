@@ -19,10 +19,20 @@ else:
     from style_worker import load_audio_model, audio_model_window_limit
 
 
+# Game descriptions were kept only where public game sound effects (Freedoom,
+# Minetest Game, SuperTux) ranked them first, measured with
+# scripts/measure-game-sounds.py on 2026-12-01 in 5 s windows: over silence /
+# over game music, blasts 8/8 and 6/8, fire 3/3 and 3/3, monster roars 2/3 and
+# 2/3; 4 of 32 other game sounds were wrongly ranked first under one of them in
+# each condition (door slams and waterfalls as blasts, a few as fire). Plain
+# speech and game music still ranked 'a person speaking' / 'video game audio'
+# first. Footsteps, digging, glass, pickups, jumps, doors, water, pain and
+# victory jingles were confused too often and are left out.
 DEFAULT_DESCRIPTIONS = (
     'a person speaking', 'laughter', 'applause', 'background music',
     'a short sound effect', 'video game audio', 'ambient noise', 'silence',
     'a person screaming', 'people cheering',
+    'an explosion or a gunshot', 'fire crackling', 'a monster roaring',
 )
 
 

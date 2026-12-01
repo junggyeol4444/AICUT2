@@ -14,6 +14,20 @@ from backend.audio import run_audio_analyzer
 
 
 class BroadcastAudioWorkerTest(unittest.TestCase):
+    def test_default_descriptions_keep_only_the_measured_game_sounds(self):
+        import importlib.util
+        from backend.broadcast_audio_worker import DEFAULT_DESCRIPTIONS
+        spec=importlib.util.spec_from_file_location('measure_game_sounds',
+            Path(__file__).resolve().parents[1]/'scripts'/'measure-game-sounds.py')
+        script=importlib.util.module_from_spec(spec);spec.loader.exec_module(script)
+        # The measurement script checks exactly the game descriptions that ship by default.
+        game=set(script.GAME_DESCRIPTIONS.values())
+        self.assertEqual(game,{'an explosion or a gunshot','fire crackling','a monster roaring'})
+        self.assertTrue(game<=set(DEFAULT_DESCRIPTIONS))
+        self.assertEqual(len(DEFAULT_DESCRIPTIONS),len(set(DEFAULT_DESCRIPTIONS)))
+        for rejected in ('footsteps','glass breaking','a victory jingle','a cartoon jump sound'):
+            self.assertNotIn(rejected,DEFAULT_DESCRIPTIONS)
+
     def test_raw_model_scores_keep_every_description_and_reject_nonfinite(self):
         labels=['설명 '+str(i) for i in range(12)]
         values=SimpleNamespace(tolist=lambda:[float(i) for i in range(len(labels))])
