@@ -27,6 +27,7 @@ import { openDiscoveryEvaluation } from './discovery-evaluation.js';
 import { refreshPendingExportAfterFailure } from './learning-export-recovery.js';
 import { createEpisodeVersion } from './episode-version.js';
 import { thumbnailDesignHtml, thumbnailUploadButton, bindThumbnailDesign } from './thumbnail-design.js';
+import { updatePanelHtml, bindUpdatePanel, startupUpdateNotice } from './update-check.js';
 
 const state = {
   learningDrafts: new Map(),
@@ -516,7 +517,7 @@ function settingsView() {
   <p><strong>위에서 자동 비교하거나 아래 값을 직접 지정할 수 있습니다.</strong> 자동 비교는 통과한 모델을 저장하며, 다운로드는 버튼을 눌렀을 때만 진행합니다. faster-whisper는 위의 ‘기존 Whisper 모델 폴더’를 사용하며, ‘WhisperX용 다운로드 모델’ 선택은 적용되지 않습니다. Ollama는 입력한 모델을 로컬에서 실행합니다.</p><p>기본 편집은 음성 대사와 선택한 화면 모델의 후보 구간 샘플을 함께 검토합니다. 화면 모델을 비우면 대사만 사용합니다. 샘플 사이의 행동과 사건 전체를 확인한 것은 아닙니다. 생성 영상은 검수가 필요합니다.</p>
   <div class="form-grid"><label>녹화 끊김 완화<input id="env-motion-enabled" type="checkbox" ${settings.motion_repair_enabled?'checked':''}></label><label>RIFE 실행 파일<input id="env-rife-executable" value="${escapeHtml(settings.rife_executable||'')}" placeholder="rife-ncnn-vulkan.exe 경로"></label><label>RIFE 모델 폴더<input id="env-rife-model" value="${escapeHtml(settings.rife_model_path||'')}" placeholder="rife-v4.6 폴더 경로"></label></div>
   <p>녹화 중 짧게 멈춘 화면을 찾아 GPU로 사이 프레임을 보정합니다. 영상 길이와 소리 시각은 유지합니다. 빠른 움직임·겹치는 물체는 왜곡될 수 있으므로 결과를 확인하세요. 설치된 모델만 사용하며 자동 다운로드하지 않습니다.</p>
-  <button class="accent-button" data-action="save-environment">설정 저장</button></section></div>`;
+  <button class="accent-button" data-action="save-environment">설정 저장</button></section>${updatePanelHtml(state.updateSettings,escapeHtml)}</div>`;
 }
 
 let installTimer;
@@ -886,6 +887,7 @@ function bindCommon() {
   $$('[data-action="cancel-ffmpeg"]').forEach(el=>el.onclick=()=>mutate(()=>api.cancelFfmpegInstall(),'설치 취소를 요청했습니다.'));
 
   $$('[data-action="check-environment"]').forEach(el=>el.onclick=loadEnvironment);
+  bindUpdatePanel(document,globalThis.aicutDesktop,escapeHtml,saved=>{state.updateSettings=saved});
   $$('[data-action="save-environment"]').forEach(el=>el.onclick=async()=>{
     const value={model_download_directory:$('#env-model-directory').value.trim(),subtitle_alignment_model:$('#env-alignment-model').value.trim(),model_selection:'manual',vision_model:$('#env-vision').value.trim(),ffmpeg_directory:$('#env-ffmpeg').value.trim(),python_executable:$('#env-python').value.trim(),
       stt_backend:$('#env-backend').value,local_model_path:$('#env-local-model').value.trim(),ollama_model:$('#env-ollama').value.trim(),stt_track_index:Number($('#env-track').value),
@@ -981,6 +983,8 @@ document.querySelector('#app').innerHTML=shell();
 setView('workspace');
 if(globalThis.aicutDesktop?.onNavigate)globalThis.aicutDesktop.onNavigate(view=>{if(view==='profile'){setView('profile');loadProfile().catch(showActionError)}});
 (async()=>{try{state.profile=globalThis.aicutDesktop?.profile?await globalThis.aicutDesktop.profile():JSON.parse(localStorage.getItem('aicut-profile')||'null')||state.profile;$('#profile-name').textContent=state.profile.name;applyMenuLanguage();}catch(error){showActionError(error)}})();
+
+(async()=>{try{state.updateSettings=await globalThis.aicutDesktop?.updateSettings?.();const notice=await startupUpdateNotice(globalThis.aicutDesktop);if(notice)toast(notice,true)}catch{/* An update check never blocks the app. */}})();
 
 withFallback(() => api.health(), null).then(async health => {
   state.runtimeOnline = Boolean(health);

@@ -47,7 +47,11 @@ async function main() {
     out: path.resolve(process.env.AICUT_RELEASE_DIR || 'release'), overwrite: true, asar: true,
     extraResource: [path.resolve('.build/sidecar/aicut-runtime.exe')],
   });
-  for (const output of outputs) copyFileSync('docs/DESKTOP.ko.md', path.join(output, '사용방법.md'));
-  console.log(`Windows 실행 폴더: ${outputs.join(', ')}`);
+  const { stageInstaller } = require('./windows-installer/stage.cjs');
+  for (const output of outputs) {
+    copyFileSync('docs/DESKTOP.ko.md', path.join(output, '사용방법.md'));
+    stageInstaller(output, source.version);
+  }
+  console.log(`Windows 실행 폴더: ${outputs.join(', ')} (설치: 폴더 안 install.cmd)`);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

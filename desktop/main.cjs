@@ -9,6 +9,7 @@ const { chooseStartup } = require('./editors.cjs');
 const { createLocalAI, needsLocalAI, requiredLocalModels } = require('./local-ai.cjs');
 const { preparePendingReferenceModels } = require('./reference-resume.cjs');
 const { createAwakeKeeper } = require('./awake.cjs');
+const { parseRepository, checkForUpdate, releasePage } = require('./update.cjs');
 
 let child, window, origin, awake, stopping = false, stopped = false;
 let restartCount = 0;
@@ -16,6 +17,12 @@ function readProfile() {
   const file=path.join(app.getPath('userData'),'profile.json');
   if(!existsSync(file))return {name:'로컬 워크스페이스',language:'ko'};
   return JSON.parse(readFileSync(file,'utf8'));
+}
+function updateFile() { return path.join(app.getPath('userData'), 'update.json'); }
+function readUpdateSettings() {
+  if (!existsSync(updateFile())) return { repository: '', check_on_start: false };
+  const value = JSON.parse(readFileSync(updateFile(), 'utf8'));
+  return { repository: typeof value.repository === 'string' ? value.repository : '', check_on_start: value.check_on_start === true };
 }
 function setMenus(language='ko') {
   const ko=language==='ko';
@@ -145,6 +152,24 @@ else {
         trusted(event);const parsed=new URL(url);
         if(parsed.protocol!=='https:'||!['accounts.google.com','www.tiktok.com','www.facebook.com','www.instagram.com'].includes(parsed.hostname)||parsed.username||parsed.password)throw Error('허용되지 않은 인증 주소입니다.');
         await shell.openExternal(parsed.href);
+      });
+      ipcMain.handle('aicut:update-settings', (event, changes) => {
+        trusted(event);
+        if (changes === undefined) return readUpdateSettings();
+        if (!changes || typeof changes.check_on_start !== 'boolean') throw Error('업데이트 설정을 확인하세요.');
+        const value = { repository: changes.repository ? parseRepository(changes.repository) : '', check_on_start: changes.check_on_start };
+        writeFileSync(updateFile() + '.tmp', JSON.stringify(value)); renameSync(updateFile() + '.tmp', updateFile());
+        return value;
+      });
+      ipcMain.handle('aicut:check-update', async event => {
+        trusted(event);
+        const { repository } = readUpdateSettings();
+        if (!repository) throw Error('업데이트를 확인할 GitHub 저장소를 먼저 저장하세요.');
+        return checkForUpdate({ repository, current: app.getVersion() });
+      });
+      ipcMain.handle('aicut:open-release', async (event, url) => {
+        trusted(event);
+        await shell.openExternal(releasePage(readUpdateSettings().repository, url));
       });
       ipcMain.handle('aicut:open-learning-youtube',async(event,url)=>{
         trusted(event);
