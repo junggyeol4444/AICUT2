@@ -17,6 +17,7 @@ from .audio import run_audio_analyzer
 from .audio_provenance import audio_observation_fingerprint, builtin_audio_settings
 from .media import check_disk_capacity, probe_media, source_file_identity
 from .activity import sample_times as activity_sample_times
+from .motion_focus import VERSION as MOTION_FOCUS_VERSION, MotionFocusError, measure_motion_focus, motion_focus_request
 from .speakers import apply_speaker_tags, assign_speakers, speaker_model_identity, speaker_request
 from .framing import apply_focus, framing_model_identity, framing_request, measure_framing
 from .model_identity import get_local_model_digest
@@ -628,8 +629,15 @@ class PipelineManager:
 
             activity_leads = []
             if options.get('activity_analysis'):
-                activity_leads = self._measure_activity(project_id, project, media, options, audio_paths,
-                                                        runner, cancel, resume, completed)
+                from .activity import ActivityError
+                try:
+                    activity_leads = self._measure_activity(project_id, project, media, options, audio_paths,
+                                                            runner, cancel, resume, completed)
+                except ActivityError as error:
+                    # An auxiliary measurement: the rest of the analysis continues without leads.
+                    self.database.clear_activity(project_id)
+                    self.database.update_status(project_id, 'UNDERSTANDING', 51,
+                        '화면 변화·소리 크기 측정에 실패해 이 단서 없이 계속합니다: ' + str(error)[-300:])
             elif options.get('activity_analysis') is False:
                 # Leads from an earlier run would describe a measurement the user turned off.
                 self.database.clear_activity(project_id)
@@ -1502,6 +1510,33 @@ class PipelineManager:
                                                              default=str).encode()).hexdigest())
                     timeline = apply_focus(timeline, framing)
                     framing_signature = framing.get('focus')
+                # Cuts without a person: use where the picture moves, for zooms and cropped portrait video.
+                motion_cuts = motion_focus_request(timeline, portrait_crop=shorts and
+                                                   options.get('shorts_vertical_mode') == 'subject_crop')
+                if motion_cuts and media.get('width'):
+                    from .environment import find_tool
+                    ffmpeg_tool = find_tool('ffmpeg')
+                    # Movement inside the user's facecam is a person's camera, not the game action.
+                    exclude = options.get('shorts_facecam_region')
+                    try:
+                        motion = self._step(
+                            project_id, f'MOTION_FOCUS_{episode_id}', 'RENDERING', 97, 97, cancel, True, completed,
+                            lambda motion_cuts=motion_cuts, exclude=exclude: measure_motion_focus(
+                                ffmpeg_tool, project['file_path'], motion_cuts, exclude=exclude, runner=runner),
+                            input_hash=hashlib.sha256(json.dumps({
+                                'version': MOTION_FOCUS_VERSION, 'source': self._file_identity(project['file_path']),
+                                'cuts': motion_cuts, 'exclude': exclude}, sort_keys=True, ensure_ascii=False,
+                                default=str).encode()).hexdigest()) if ffmpeg_tool else {}
+                    except MotionFocusError as error:
+                        # Framing falls back to the centre / blurred fill; the video is still made.
+                        motion = {}
+                        self.database.update_status(project_id, 'RENDERING', 97,
+                            '화면 움직임 위치를 재지 못해 가운데 기준으로 만듭니다: ' + str(error)[-300:])
+                    if motion:
+                        timeline = apply_focus(timeline, motion)
+                        if motion.get('focus'):
+                            framing_signature = {**(framing_signature or {}),
+                                                 **{f'motion:{key}': value for key, value in motion['focus'].items()}}
                 run_style, run_examples = episode_options.get('_run_editing_context') or (None, [])
                 subtitle_observations = [item for example in run_examples if isinstance(example, dict)
                     for item in (example.get('style_observations') or []) if isinstance(item, dict)

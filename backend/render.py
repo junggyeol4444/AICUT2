@@ -229,7 +229,9 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
         portrait = plan.height > plan.width
         mode = plan.vertical_mode if portrait else None
         if mode == 'auto':
-            mode = 'subject_crop' if focus else 'blur_fill'
+            # Automatic portrait framing crops only around a person; where the picture moves
+            # (games, screens) the whole frame stays visible over a blurred fill.
+            mode = 'subject_crop' if focus and focus.get('basis') != 'motion_activity' else 'blur_fill'
         if mode == 'subject_crop':
             video_filters = [*head_filters, *subject_crop_filters(plan.width, plan.height, focus)]
         elif mode in ('blur_fill', 'split_facecam') and not audio_only:
