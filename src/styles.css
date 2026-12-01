@@ -194,3 +194,6 @@ input::placeholder,textarea::placeholder { color:#9caabb; opacity:1; }
 .visual-candidate { padding: 1rem 0; border-bottom: 1px solid #35404d; }
 .visual-candidate-previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; margin-top: .75rem; }
 .visual-candidate-previews img { display: block; width: 100%; max-width: 480px; height: auto; margin-top: .5rem; }
+.thumbnail-drafts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: .75rem; margin: .75rem 0; }
+.thumbnail-draft { display: grid; gap: .35rem; }
+.thumbnail-draft img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }

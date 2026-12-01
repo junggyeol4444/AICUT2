@@ -695,6 +695,28 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self.json({"episode_id": episode_id, **paths, "thumbnails": thumbnails})
                 else:
                     self.json({"episode_id": episode_id, "dry_run": True, "thumbnail_commands": commands})
+            elif path.startswith('/api/episodes/') and path.endswith('/thumbnail-drafts'):
+                from .media import probe_media
+                from .thumbnail_design import draft_preview, make_drafts
+                episode_id = path.split('/')[3]
+                episode = self.runtime.database.get_episode(episode_id)
+                video = episode.get('output_mp4_path')
+                if not video or not Path(video).is_file():
+                    raise ValueError('저장된 영상 파일이 없습니다. 먼저 영상을 저장하세요.')
+                folder = Path(self.runtime.readiness_storage) / episode_id / 'thumbnail-drafts'
+                result = make_drafts(video, probe_media(video).duration_sec, payload, folder)
+                for draft in result['drafts']:
+                    draft['data_url'] = draft_preview(draft['path'], folder)
+                self.json({'episode_id': episode_id, **result})
+            elif path.startswith('/api/episodes/') and path.endswith('/thumbnail'):
+                from .thumbnail_design import draft_preview
+                episode_id = path.split('/')[3]
+                self.runtime.database.get_episode(episode_id)
+                folder = Path(self.runtime.readiness_storage) / episode_id / 'thumbnail-drafts'
+                draft_preview(str(payload.get('path') or ''), folder)
+                chosen = str(Path(payload['path']).expanduser().resolve())
+                self.runtime.database.set_episode_thumbnail(episode_id, chosen)
+                self.json({'episode_id': episode_id, 'thumbnail_path': chosen})
             elif path.startswith("/api/episodes/") and path.endswith("/editor-export"):
                 episode_id = path.split("/")[3]
                 episode = self.runtime.database.get_episode(episode_id)

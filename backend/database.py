@@ -1500,6 +1500,14 @@ class Database:
             if not result.rowcount:
                 raise KeyError(episode_id)
 
+    def set_episode_thumbnail(self, episode_id: str, thumbnail_path: str) -> None:
+        """The thumbnail the user chose for this video (used when uploading it)."""
+        with self.connect() as connection:
+            result = connection.execute('UPDATE episodes SET thumbnail_path=? WHERE episode_id=?',
+                                        (thumbnail_path, episode_id))
+            if not result.rowcount:
+                raise KeyError(episode_id)
+
     def queue_upload(self, episode_id: str, privacy_status: str = "PRIVATE") -> dict[str, Any]:
         if privacy_status not in {"PRIVATE", "UNLISTED"}:
             raise ValueError("검수 게이트에서는 PRIVATE 또는 UNLISTED 업로드만 허용됩니다.")
