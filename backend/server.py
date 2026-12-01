@@ -231,6 +231,21 @@ class ApiHandler(BaseHTTPRequestHandler):
         except SocialUploadError as error:
             raise ValueError(str(error)) from None
 
+    def _content_categories(self):
+        """Categories with the number of learned editing styles in each."""
+        from .content_types import same_name
+        from .editing_styles import list_styles
+        styles = list_styles(self.runtime.database)
+        return [{**category, 'style_count': sum(1 for style in styles if same_name(style.get('category'), category['name']))}
+                for category in self.runtime.database.content_categories()]
+
+    def _checked_content_type(self, value):
+        from .content_types import requested_category
+        chosen = requested_category(value)
+        if chosen and self.runtime.database.content_category(chosen) is None:
+            raise ValueError('고른 영상 카테고리를 찾을 수 없습니다. 카테고리를 다시 고르세요.')
+        return chosen or 'auto'
+
     @property
     def runtime(self) -> Runtime:
         return self.server.runtime
@@ -298,11 +313,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/projects/") and path.endswith("/episodes"):
                 self.json(self.runtime.database.list_episodes(path.split("/")[3]))
             elif path.startswith('/api/projects/') and path.endswith('/content-type'):
-                from .content_types import KINDS, LABELS
                 project_id = path.split('/')[3]
                 self.json({'requested': self.runtime.database.run_options(project_id).get('content_type', 'auto'),
                            'resolved': self.runtime.database.content_type(project_id),
-                           'kinds': [{'kind': kind, 'label': LABELS[kind]} for kind in KINDS]})
+                           'categories': self._content_categories()})
+            elif path == '/api/content-categories':
+                self.json({'categories': self._content_categories()})
             elif path.startswith("/api/projects/") and path.endswith("/logs"):
                 self.json(self.runtime.database.logs(path.split("/")[3]))
             elif path.startswith("/api/projects/") and path.endswith("/job"):
@@ -603,13 +619,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif path.startswith("/api/strategies/") and path.endswith("/deactivate"):
                 self.json(self.runtime.database.deactivate_strategy_version(path.split("/")[3]))
             elif path.startswith('/api/projects/') and path.endswith('/content-type'):
-                from .content_types import requested_kind
                 project_id = path.split('/')[3]
-                value = payload.get('content_type')
-                # The next run plans with this kind ('auto' = the model's estimate).
-                stored = 'auto' if requested_kind(value) is None else value
+                # The next run plans with this category ('auto' = the model's estimate).
+                stored = self._checked_content_type(payload.get('content_type'))
                 self.runtime.database.run_options(project_id, {'content_type': stored})
                 self.json({'requested': stored, 'resolved': self.runtime.database.content_type(project_id)})
+            elif path == '/api/content-categories':
+                self.json(self.runtime.database.create_content_category(payload), HTTPStatus.CREATED)
+            elif path == '/api/content-categories/restore':
+                self.json(self.runtime.database.restore_builtin_categories())
+            elif path.startswith('/api/content-categories/') and path.endswith('/delete'):
+                if self.runtime.pipeline.has_running_jobs():
+                    raise ValueError('진행 중인 작업이 끝난 뒤 카테고리를 지우세요.')
+                self.json(self.runtime.database.delete_content_category(path.split('/')[3]))
+            elif path.startswith('/api/content-categories/') and len(path.split('/')) == 4:
+                self.json(self.runtime.database.update_content_category(path.split('/')[3], payload))
             elif path.startswith('/api/projects/') and path.endswith('/discovery-evaluation'):
                 try:
                     self.json(save_evaluation(self.runtime.database, path.split('/')[3], payload))
@@ -634,6 +658,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 settings = self.runtime.settings.load()
                 current_options = production_options(settings, self.runtime.settings.path.parent / 'models',
                                                      effective_options, render_only=bool(payload.get('render_only')))
+                if current_options.get('content_type') not in (None, 'auto'):
+                    self._checked_content_type(current_options['content_type'])
                 accepted = self.runtime.pipeline.submit(
                     project_id, payload.get("manifest_path"), options=merge_run_options(
                         saved_options, current_options, requested_options,

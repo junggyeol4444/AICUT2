@@ -364,12 +364,13 @@ def shorts_options(requested):
 
 
 def content_type_options(requested):
-    """Game / vlog / ASMR / general for the default edit; 'auto' asks the producer to estimate."""
-    from .content_types import KINDS
+    """Video category for the default edit; 'auto' asks the producer to estimate.
+
+    Only the form is checked here; the server checks that the category exists.
+    """
+    from .content_types import requested_category
     value = requested.get('content_type', 'auto')
-    if value not in ('auto', *KINDS):
-        raise ValueError('영상 종류는 자동·게임·브이로그·ASMR·일반 중에서 고르세요.')
-    return {'content_type': value}
+    return {'content_type': requested_category(value) or 'auto'}
 
 
 def activity_options(requested):

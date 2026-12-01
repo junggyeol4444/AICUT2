@@ -392,9 +392,23 @@ CREATE TABLE IF NOT EXISTS activity_measurements (
   created_at TEXT NOT NULL
 );
 
--- Game / vlog / ASMR / general used for the default edit (backend/content_types.py).
+-- The category a project's last planning run used: the user's choice or the model's estimate
+-- (backend/content_types.py).
 CREATE TABLE IF NOT EXISTS project_content_types (
   project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
   content_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- Video categories: minimal rules for the default edit and the groups learned editing styles
+-- belong to (backend/content_types.py). The v4 migration fills in the built-in list.
+CREATE TABLE IF NOT EXISTS content_categories (
+  category_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  rules_json TEXT NOT NULL DEFAULT '{}',
+  builtin INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

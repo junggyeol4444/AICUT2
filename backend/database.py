@@ -149,10 +149,55 @@ def _remap_composed_evidence_conflicts(connection, manifest, *, include_episodes
 # schema.sql plus the column additions in ``_apply_schema``; databases made
 # before versioning report 0. Raise this and add an entry to ``MIGRATIONS``
 # for each later change.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # v2: activity_measurements table (created by schema.sql; nothing to convert).
 # v3: project_content_types table (created by schema.sql; nothing to convert).
-MIGRATIONS: dict[int, Any] = {}
+# v4: content_categories table, filled with the built-in categories and the
+#     categories already given to learned editing styles.
+
+
+def _add_category(connection, category_id, value, *, builtin, position):
+    stamp = now()
+    connection.execute(
+        'INSERT INTO content_categories(category_id,name,description,rules_json,builtin,position,created_at,updated_at) '
+        'VALUES(?,?,?,?,?,?,?,?)',
+        (category_id, value['name'], value.get('description', ''), json.dumps(value.get('rules') or {}, ensure_ascii=False),
+         1 if builtin else 0, position, stamp, stamp))
+
+
+def _seed_content_categories(connection):
+    from .content_types import builtin_categories, new_category_id
+    taken = {row[0].casefold() for row in connection.execute('SELECT name FROM content_categories')}
+    ids = {row[0] for row in connection.execute('SELECT category_id FROM content_categories')}
+    position = connection.execute('SELECT COALESCE(MAX(position),0) FROM content_categories').fetchone()[0]
+    for item in builtin_categories():
+        if item['category_id'] in ids or item['name'].casefold() in taken:
+            continue
+        position += 1
+        _add_category(connection, item['category_id'], item, builtin=True, position=position)
+        taken.add(item['name'].casefold())
+    for (profile,) in connection.execute('SELECT profile_json FROM editing_styles ORDER BY rowid').fetchall():
+        try:
+            name = ' '.join(str(json.loads(profile).get('category') or '').split())
+        except ValueError:
+            continue
+        if name and name.casefold() not in taken:
+            position += 1
+            _add_category(connection, new_category_id(), {'name': name}, builtin=False, position=position)
+            taken.add(name.casefold())
+
+
+def ensure_content_category(connection, name):
+    """A category typed for a learned editing style joins the category list (inside the caller's transaction)."""
+    from .content_types import new_category_id
+    name = ' '.join(str(name or '').split())
+    if not name or connection.execute('SELECT 1 FROM content_categories WHERE name=?', (name,)).fetchone():
+        return
+    position = connection.execute('SELECT COALESCE(MAX(position),0)+1 FROM content_categories').fetchone()[0]
+    _add_category(connection, new_category_id(), {'name': name}, builtin=False, position=position)
+
+
+MIGRATIONS: dict[int, Any] = {4: _seed_content_categories}
 
 
 class DatabaseVersionError(RuntimeError):
@@ -1583,6 +1628,103 @@ class Database:
             row = connection.execute('SELECT content_json FROM project_content_types WHERE project_id=?',
                                      (project_id,)).fetchone()
         return json.loads(row['content_json']) if row else None
+
+    @staticmethod
+    def _category_row(row) -> dict[str, Any]:
+        return {'category_id': row['category_id'], 'name': row['name'], 'description': row['description'],
+                'rules': json.loads(row['rules_json']), 'builtin': bool(row['builtin'])}
+
+    def content_categories(self) -> list[dict[str, Any]]:
+        with self.connect() as connection:
+            rows = connection.execute('SELECT * FROM content_categories ORDER BY position, rowid').fetchall()
+        return [self._category_row(row) for row in rows]
+
+    def content_category(self, category_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute('SELECT * FROM content_categories WHERE category_id=?', (category_id,)).fetchone()
+        return self._category_row(row) if row else None
+
+    def create_content_category(self, value: dict[str, Any]) -> dict[str, Any]:
+        from .content_types import ContentTypeError, new_category_id, validate_category
+        checked = validate_category(value)
+        category_id = new_category_id()
+        with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if connection.execute('SELECT 1 FROM content_categories WHERE name=?', (checked['name'],)).fetchone():
+                raise ContentTypeError('같은 이름의 카테고리가 있습니다.')
+            position = connection.execute('SELECT COALESCE(MAX(position),0)+1 FROM content_categories').fetchone()[0]
+            _add_category(connection, category_id, checked, builtin=False, position=position)
+        return self.content_category(category_id)
+
+    def update_content_category(self, category_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """Edit name, description or minimal rules. A new name follows into that category's learned styles."""
+        from .content_types import ContentTypeError, same_name, validate_category
+        from .editing_styles import export_style_library, validate_style
+        if not isinstance(changes, dict) or set(changes) - {'name', 'description', 'rules'}:
+            raise ContentTypeError('지원하지 않는 카테고리 수정 항목입니다.')
+        renamed = 0
+        with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM content_categories WHERE category_id=?', (category_id,)).fetchone()
+            if row is None:
+                raise ContentTypeError('카테고리를 찾을 수 없습니다.')
+            previous = self._category_row(row)
+            checked = validate_category({**previous, **changes})
+            if connection.execute('SELECT 1 FROM content_categories WHERE name=? AND category_id<>?',
+                                  (checked['name'], category_id)).fetchone():
+                raise ContentTypeError('같은 이름의 카테고리가 있습니다.')
+            if checked['name'] != previous['name']:
+                for style_id, profile in connection.execute('SELECT style_id, profile_json FROM editing_styles').fetchall():
+                    style = json.loads(profile)
+                    if same_name(style.get('category'), previous['name']):
+                        style = validate_style({**style, 'category': checked['name']})
+                        connection.execute('UPDATE editing_styles SET profile_json=? WHERE style_id=?',
+                                           (json.dumps(style, ensure_ascii=False, allow_nan=False), style_id))
+                        renamed += 1
+            connection.execute(
+                'UPDATE content_categories SET name=?,description=?,rules_json=?,updated_at=? WHERE category_id=?',
+                (checked['name'], checked['description'], json.dumps(checked['rules'], ensure_ascii=False), now(),
+                 category_id))
+        if renamed:
+            export_style_library(self)
+        return {'category': self.content_category(category_id), 'renamed_styles': renamed}
+
+    def delete_content_category(self, category_id: str) -> dict[str, Any]:
+        """Remove a category no learned style uses; projects that chose it go back to the estimate."""
+        from .content_types import FALLBACK_ID, ContentTypeError, same_name
+        with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM content_categories WHERE category_id=?', (category_id,)).fetchone()
+            if row is None:
+                raise ContentTypeError('카테고리를 찾을 수 없습니다.')
+            if category_id == FALLBACK_ID:
+                raise ContentTypeError(f"'{row['name']}' 카테고리는 다른 카테고리에 맞지 않는 영상에 쓰므로 지울 수 없습니다.")
+            styles = [style.get('name') for style in (json.loads(profile) for (profile,) in
+                      connection.execute('SELECT profile_json FROM editing_styles').fetchall())
+                      if same_name(style.get('category'), row['name'])]
+            if styles:
+                raise ContentTypeError(f"이 카테고리로 학습한 편집법이 {len(styles)}개 있습니다({', '.join(map(str, styles[:3]))}). "
+                                       '편집법의 카테고리를 바꾼 뒤 지우세요.')
+            reset = 0
+            for project_id, options_json in connection.execute(
+                    'SELECT project_id, options_json FROM project_run_options').fetchall():
+                options = json.loads(options_json)
+                if options.get('content_type') == category_id:
+                    options['content_type'] = 'auto'
+                    connection.execute('UPDATE project_run_options SET options_json=? WHERE project_id=?',
+                                       (json.dumps(options), project_id))
+                    reset += 1
+            connection.execute('DELETE FROM content_categories WHERE category_id=?', (category_id,))
+        return {'deleted': True, 'category_id': category_id, 'reset_projects': reset}
+
+    def restore_builtin_categories(self) -> dict[str, Any]:
+        """Put back built-in categories that were removed (a name now used by another category is skipped)."""
+        with self.connect() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            before = connection.execute('SELECT COUNT(*) FROM content_categories').fetchone()[0]
+            _seed_content_categories(connection)
+            added = connection.execute('SELECT COUNT(*) FROM content_categories').fetchone()[0] - before
+        return {'added': added}
 
     def clear_activity(self, project_id: str) -> None:
         with self.connect() as connection:

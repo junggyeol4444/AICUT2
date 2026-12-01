@@ -467,7 +467,7 @@ class PipelineManager:
                         raise ValueError('실행 환경에서 로컬 내용 분석 모델을 설정하세요.')
                     data = {**self.database.analysis_input(project_id, editing_context=options.get("_run_editing_context")),
                             'production_mode': 'longform', 'reuse_discovered_events': True,
-                            **({'content_type': options['content_type']} if options.get('content_type') else {})}
+                            **self._content_type_input(options)}
                     if any(str(arg).replace('\\', '/').endswith('backend/local_ai.py') for arg in command):
                         # Audio rows alone cannot establish which source produced
                         # them. Use only a verified coarse-audio record; precision
@@ -937,9 +937,8 @@ class PipelineManager:
             manifest_path = options.get("manifest_path")
             if producer_executable:
                 producer_input = self.database.analysis_input(project_id, editing_context=options.get("_run_editing_context"))
-                if options.get('content_type'):
-                    # 'auto' lets the producer estimate game / vlog / ASMR / general.
-                    producer_input['content_type'] = options['content_type']
+                # The category request ('auto' = the producer estimates) and the categories it may use.
+                producer_input.update(self._content_type_input(options))
                 producer_hash = self._hash_context.value
                 if discovery_executable:
                     producer_hash = discovery_state.digest([producer_hash,discovery_hash,discovered['manifest']])
@@ -1037,7 +1036,8 @@ class PipelineManager:
                     'audio_discovery_exclusion_reason':producer_input.get('audio_discovery_exclusion_reason'),
                     'understanding_context_exclusion':producer_input.get('understanding_context_exclusion'),
                     **({'activity_leads':producer_input['activity_leads']} if producer_input.get('activity_leads') else {}),
-                    **({'content_type':[producer_input['content_type'],'content-type-v1']}
+                    **({'content_type':[producer_input['content_type'],producer_input['content_categories'],
+                                        'content-type-v2']}
                        if producer_input.get('content_type') else {}),
                 }, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 produced = self._step(
@@ -1886,8 +1886,23 @@ class PipelineManager:
             raise ValueError("캘리브레이션 pipeline_options는 객체여야 합니다.")
         return {**defaults, **options, "calibration_profile_version": profile["measured_at"]}
 
+    def _content_type_input(self, options):
+        """The category request and the categories the producer may use (all of them for an estimate)."""
+        value = options.get('content_type')
+        if not value:
+            return {}
+        if value == 'auto':
+            categories = self.database.content_categories()
+        else:
+            category = self.database.content_category(value)
+            if category is None:
+                raise ValueError('고른 영상 카테고리가 지워졌습니다. 프로젝트 화면에서 카테고리를 다시 고르세요.')
+            categories = [category]
+        return {'content_type': value, 'content_categories': [
+            {key: item[key] for key in ('category_id', 'name', 'description', 'rules')} for item in categories]}
+
     def _record_content_type(self, project_id, manifest):
-        """Keep the kind the producer used (user's choice or its estimate) on the project."""
+        """Keep the category the producer used (user's choice or its estimate) on the project."""
         content = manifest.pop('content_type', None) if isinstance(manifest, dict) else None
         if isinstance(content, dict) and content.get('kind'):
             self.database.save_content_type(project_id, content)

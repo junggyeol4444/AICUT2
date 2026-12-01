@@ -153,6 +153,8 @@ def save_style(database, value, *, connection=None):
         value.pop('reviewed_editing_examples', None)
         c.execute('INSERT INTO editing_styles VALUES(?,?) ON CONFLICT(style_id) DO UPDATE SET profile_json=excluded.profile_json',
                   (value['style_id'],json.dumps(value,ensure_ascii=False,allow_nan=False)))
+        from .database import ensure_content_category
+        ensure_content_category(c, value['category'])
     # A caller-owned transaction must commit before another connection can export it.
     if connection is None:export_style_library(database)
     return value
@@ -204,6 +206,8 @@ def update_style(database, style_id, changes):
         value.pop('reviewed_editing_examples', None)
         c.execute('UPDATE editing_styles SET profile_json=? WHERE style_id=?',
                   (json.dumps(value, ensure_ascii=False, allow_nan=False), style_id))
+        from .database import ensure_content_category
+        ensure_content_category(c, value['category'])
     export_style_library(database)
     return value
 
