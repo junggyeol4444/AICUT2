@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Callable
+from .worker_paths import current_worker_command
 
 
 class LongTermUnderstandingError(RuntimeError):
@@ -18,7 +20,7 @@ def run_window_understanding(
     if not executable or not all(isinstance(value, str) and value for value in executable):
         raise LongTermUnderstandingError("장기 이해 AI 실행 명령은 비어 있지 않은 인자 배열이어야 합니다.")
     start, end = float(window["start_sec"]), float(window["end_sec"])
-    if start < 0 or end <= start or not isinstance(memory, dict):
+    if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or not isinstance(memory, dict):
         raise LongTermUnderstandingError("장기 이해 입력 시간 범위 또는 메모리가 올바르지 않습니다.")
     output = Path(output_path).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -26,8 +28,9 @@ def run_window_understanding(
     input_path.write_text(json.dumps({
         "window": window, "timeline": timeline, "memory": memory,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
-    command = [*executable, "--input", str(input_path), "--output", str(output)]
-    result = runner(command, capture_output=True, text=True, check=False)
+    output.unlink(missing_ok=True)
+    command = [*current_worker_command(executable), "--input", str(input_path), "--output", str(output)]
+    result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if result.returncode:
         raise LongTermUnderstandingError(result.stderr[-4000:] or "장기 방송 이해 AI 실행에 실패했습니다.")
     if not output.is_file():
@@ -51,7 +54,7 @@ def _normalize(payload: dict, start: float, end: float, command: list[str]) -> d
     normalized = []
     for item in precision:
         begin, finish = float(item["start_sec"]), float(item["end_sec"])
-        if begin < start or finish <= begin or finish > end:
+        if not math.isfinite(begin) or not math.isfinite(finish) or begin < start or finish <= begin or finish > end:
             raise LongTermUnderstandingError("장기 이해 정밀 구간이 현재 창을 벗어났습니다.")
         normalized.append({"start_sec": begin, "end_sec": finish,
                            "reason": str(item.get("reason", "understanding_uncertainty"))})

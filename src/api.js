@@ -12,11 +12,17 @@ export class ApiError extends Error {
 export async function request(path, options = {}) {
   let response;
   try {
+    if (globalThis.aicutDesktop) {
+      const result = await globalThis.aicutDesktop.request(path, options);
+      if (!result.ok) throw new ApiError(result.payload.message || result.payload.error, result.status, result.payload.error);
+      return result.payload;
+    }
     response = await fetch(`${API_ROOT}${path}`, {
-      headers: { 'Content-Type': 'application/json', ...options.headers },
       ...options,
+      headers: { 'Content-Type': 'application/json', ...options.headers },
     });
   } catch (error) {
+    if (error.status) throw new ApiError(error.message, error.status, error.code);
     throw new ApiError(`로컬 런타임에 연결할 수 없습니다: ${error.message}`);
   }
   const contentType = response.headers.get('content-type') || '';
@@ -30,10 +36,43 @@ export async function request(path, options = {}) {
 }
 
 export const api = {
+  modelInventory: () => request('/runtime/models'),
+  modelStatus: () => request('/runtime/models/status'),
+  compareModels: payload => request('/runtime/models/compare',{method:'POST',body:JSON.stringify(payload)}),
+  downloadModels: ids => request('/runtime/models/download',{method:'POST',body:JSON.stringify({ids,compare_after:false})}),
+  modelCatalog: () => request('/runtime/models/catalog'),
+  cancelModels: () => request('/runtime/models/cancel',{method:'POST',body:'{}'}),
+  manualModels: () => request('/runtime/models/manual',{method:'POST',body:'{}'}),
+  accounts: () => request('/accounts'),
+  configureYouTube: payload => request('/accounts/youtube/configure',{method:'POST',body:JSON.stringify(payload)}),
+  connectYouTube: () => request('/youtube/oauth/start'),
+  socialUploads: () => request('/social/uploads'),
+  configureSocial: (name, payload) => request(`/social/${name}/configure`, {method:'POST', body:JSON.stringify(payload)}),
+  connectSocial: name => request(`/social/${name}/oauth/start`),
+  disconnectSocial: name => request(`/social/${name}/disconnect`, {method:'POST', body:'{}'}),
+  createSocialUpload: payload => request('/social/uploads', {method:'POST', body:JSON.stringify(payload)}),
+  runSocialUpload: id => request(`/social/uploads/${encodeURIComponent(id)}/run`, {method:'POST', body:'{}'}),
+  cancelSocialUpload: id => request(`/social/uploads/${encodeURIComponent(id)}/cancel`, {method:'POST', body:'{}'}),
+  disconnectYouTube: () => request('/accounts/youtube/disconnect',{method:'POST',body:'{}'}),
+  learningJobs: () => request('/learning/compare'),
+  editingStyles: () => request('/learning/styles'),
+  updateEditingStyle: (id,payload) => request(`/learning/styles/${encodeURIComponent(id)}`,{method:'POST',body:JSON.stringify(payload)}),
+  compareEditing: payload => request('/learning/compare', {method:'POST',body:JSON.stringify(payload)}),
+  approveLearning: (id,payload) => request(`/learning/compare/${id}/approve`,{method:'POST',body:JSON.stringify(payload)}),
+  previewLearningVisual: (id,index,role,sampleIndex) => request(`/learning/compare/${encodeURIComponent(id)}/visual-preview`,{method:'POST',body:JSON.stringify({observation_index:index,role,sample_index:sampleIndex})}),
+  cancelLearning: id => request(`/learning/compare/${id}/cancel`,{method:'POST',body:'{}'}),
+  environment: () => request('/runtime/environment'),
+  ffmpegInstallStatus: () => request('/runtime/tools/ffmpeg'),
+  installFfmpeg: () => request('/runtime/tools/ffmpeg', {method:'POST',body:'{}'}),
+  cancelFfmpegInstall: () => request('/runtime/tools/ffmpeg/cancel', {method:'POST',body:'{}'}),
+  settings: () => request('/runtime/settings'),
+  saveSettings: payload => request('/runtime/settings', {method:'POST',body:JSON.stringify(payload)}),
   health: () => request('/health'),
   projects: () => request('/projects'),
+  deleteProject: id => request(`/projects/${id}/delete`, {method:'POST',body:'{}'}),
   project: projectId => request(`/projects/${projectId}`),
   createProject: payload => request('/projects', { method: 'POST', body: JSON.stringify(payload) }),
+  createEpisodeVersion: (id, payload) => request(`/episodes/${encodeURIComponent(id)}/versions`, { method: 'POST', body: JSON.stringify(payload) }),
   runProject: (projectId, options = {}) => request(`/projects/${projectId}/run`, {
     method: 'POST', body: JSON.stringify(options),
   }),
@@ -43,11 +82,17 @@ export const api = {
   }),
   job: projectId => request(`/projects/${projectId}/job`),
   candidates: projectId => request(`/projects/${projectId}/candidates`),
+  events: projectId => request(`/projects/${projectId}/events`),
   episodes: projectId => request(`/projects/${projectId}/episodes`),
   reviewCandidate: (candidateId, decision, feedback = '') => request(`/candidates/${candidateId}/review`, {
     method: 'POST', body: JSON.stringify({ decision, feedback }),
   }),
   timeline: episodeId => request(`/episodes/${episodeId}/timeline`),
+  captionReview: (episodeId, reviewId, offset) => request(`/episodes/${encodeURIComponent(episodeId)}/caption-review?`+
+    new URLSearchParams({review_id:reviewId, offset:String(offset)})),
+  discoveryEvaluation: id => request(`/projects/${encodeURIComponent(id)}/discovery-evaluation`),
+  saveDiscoveryEvaluation: (id,value) => request(`/projects/${encodeURIComponent(id)}/discovery-evaluation`, {
+    method:'POST',body:JSON.stringify(value)}),
   renderEpisode: (episodeId, options = {}) => request(`/episodes/${episodeId}/render`, {
     method: 'POST', body: JSON.stringify(options),
   }),
@@ -61,9 +106,19 @@ export const api = {
     method: 'POST', body: JSON.stringify({ privacy_status: privacyStatus }),
   }),
   uploads: () => request('/uploads'),
+  uploadMetadata: (id,payload) => request(`/episodes/${id}/upload-metadata`,{method:'POST',body:JSON.stringify(payload)}),
   runUpload: uploadId => request(`/uploads/${uploadId}/run`, { method: 'POST', body: '{}' }),
   calibrations: () => request('/calibrations'),
   references: () => request('/references'),
+  colorGrade: payload => request('/learning/color-grade', {method:'POST', body:JSON.stringify(payload)}),
+  fontCandidates: payload => request('/learning/font-candidates', {method:'POST', body:JSON.stringify(payload)}),
+  referenceJobs: () => request('/reference-queue'),
+  referenceJob: id => request(`/reference-queue/${encodeURIComponent(id)}`),
+  enqueueReferences: payload => request('/reference-queue', {method:'POST', body:JSON.stringify(payload)}),
+  approveReference: (id, patternIds) => request(`/reference-queue/${encodeURIComponent(id)}/approve`, {
+    method:'POST', body:JSON.stringify({pattern_ids:patternIds})}),
+  discardReference: id => request(`/reference-queue/${encodeURIComponent(id)}/discard`, {method:'POST',body:'{}'}),
+  retryReference: id => request(`/reference-queue/${encodeURIComponent(id)}/retry`, {method:'POST',body:'{}'}),
   knowledgePatterns: kind => request(`/knowledge/patterns${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`),
   calibrate: payload => request('/calibrations', { method: 'POST', body: JSON.stringify(payload) }),
   sourceOutputPairs: () => request('/learning/source-output'),
@@ -71,6 +126,11 @@ export const api = {
     method: 'POST', body: JSON.stringify(payload),
   }),
   performance: episodeId => request(`/episodes/${episodeId}/performance`),
+  strategies: channel => request('/strategies?'+new URLSearchParams({channel_ref:channel})),
+  analyzeStrategy: (channel,profile,attribution_profile) => request('/strategies/analyze', {method:'POST',
+    body:JSON.stringify({channel_ref:channel,profile,attribution_profile})}),
+  activateStrategy: id => request(`/strategies/${encodeURIComponent(id)}/activate`, {method:'POST',body:'{}'}),
+  stopStrategy: id => request(`/strategies/${encodeURIComponent(id)}/deactivate`, {method:'POST',body:'{}'}),
   collectPerformance: (episodeId, payload) => request(`/episodes/${episodeId}/performance`, {
     method: 'POST', body: JSON.stringify(payload),
   }),

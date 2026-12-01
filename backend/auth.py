@@ -7,7 +7,9 @@ from collections.abc import Mapping
 class ApiKeyGuard:
     """Optional bearer-token guard for the local API; disabled when no key is configured."""
 
-    exempt_paths = frozenset({"/api/health", "/api/youtube/oauth/callback"})
+    # OAuth callbacks are opened by the system browser; each checks its own state value.
+    exempt_paths = frozenset({"/api/health", "/api/youtube/oauth/callback",
+                              "/api/social/tiktok/oauth/callback", "/api/social/meta/oauth/callback"})
 
     def __init__(self, api_key: str | None):
         self._api_key = (api_key or "").strip()

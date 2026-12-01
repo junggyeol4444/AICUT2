@@ -7,3 +7,9 @@ npm-debug.log*
 *.db-wal
 __pycache__/
 *.pyc
+.build/
+release/
+test-results.txt
+package-results.txt
+package-smoke*.txt
+settings.json

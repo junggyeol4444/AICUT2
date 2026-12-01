@@ -11,6 +11,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.editor_jobs import write_job_state
+from backend.editor_export import editor_frame_rate
 from backend.plugin_bridge import InEditorBridge, editor_environment
 
 
@@ -20,9 +21,10 @@ def main() -> None:
     parser.add_argument("--workspace", default=os.environ.get("AICUT_EDITOR_WORKSPACE", "~/.aicut-editor"))
     parser.add_argument("--options-json", default=os.environ.get("AICUT_EDITOR_OPTIONS"))
     parser.add_argument("--manifest", default=os.environ.get("AICUT_EDITOR_MANIFEST"))
-    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--fps", type=editor_frame_rate, default=30)
     parser.add_argument("--result-file")
     parser.add_argument("--job-id")
+    parser.add_argument('--studio-settings')
     args = parser.parse_args()
     state_path = Path(args.result_file).expanduser().resolve() if args.result_file else None
     previous_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path and state_path.is_file() else {}
@@ -37,6 +39,12 @@ def main() -> None:
         options, environment_manifest = editor_environment()
         if args.options_json:
             options = json.loads(Path(args.options_json).read_text(encoding="utf-8"))
+        if args.studio_settings:
+            from backend.environment import SettingsStore, production_options
+            os.environ['AICUT_SETTINGS_FILE']=str(Path(args.studio_settings).resolve())
+            store=SettingsStore(args.studio_settings)
+            options={**production_options(store.load(), store.path.parent/'models', options,
+                                          render_only=bool(options.get('render_only'))), **options}
         result = InEditorBridge(args.workspace).analyze_selected_media(
             args.media, options=options, manifest_path=args.manifest or environment_manifest, fps=args.fps,
         )
@@ -58,4 +66,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Editor hosts read redirected output as UTF-8 regardless of the Windows code page.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     main()

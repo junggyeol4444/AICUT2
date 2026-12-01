@@ -19,7 +19,10 @@ class MediaProbeTest(unittest.TestCase):
                     {"codec_type": "audio", "codec_name": "opus"},
                 ],
             }
-            runner = lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            def runner(*args, **kwargs):
+                self.assertEqual(kwargs['encoding'], 'utf-8')
+                self.assertEqual(kwargs['errors'], 'replace')
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
             info = probe_media(source.name, runner=runner)
         self.assertEqual((info.width, info.height, info.audio_tracks), (1920, 1080, 2))
         self.assertAlmostEqual(info.frame_rate, 59.94, places=2)

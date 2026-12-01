@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -15,7 +16,7 @@ class DatabaseBackupTest(unittest.TestCase):
             database = Database(root / "aicut.db")
             project = database.create_project({"file_path": "/media/live.mkv"})
             result = DatabaseBackupManager(database, root / "backups").create()
-            with sqlite3.connect(result["path"]) as connection:
+            with closing(sqlite3.connect(result["path"])) as connection:
                 stored = connection.execute(
                     "SELECT project_id FROM projects WHERE project_id=?", (project["project_id"],),
                 ).fetchone()

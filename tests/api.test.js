@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 
 import { ApiError, request } from '../src/api.js';
 
+test('desktop validation errors retain their HTTP status', async t => {
+  const original = globalThis.aicutDesktop;
+  t.after(() => { if(original) globalThis.aicutDesktop=original; else delete globalThis.aicutDesktop; });
+  globalThis.aicutDesktop = {request: async () => ({ok:false,status:400,payload:{message:'설정값을 확인하세요.',error:'invalid_request'}})};
+  await assert.rejects(request('/runtime/settings'), error => error instanceof ApiError && error.status===400 && error.code==='invalid_request');
+});
+
 test('request preserves structured API errors for user-visible mutations', async t => {
   const originalFetch = global.fetch;
   t.after(() => { global.fetch = originalFetch; });

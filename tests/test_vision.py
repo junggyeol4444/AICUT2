@@ -8,6 +8,26 @@ from backend.vision import VisionAnalyzerError, run_vision_analyzer
 
 
 class VisionAnalyzerTest(unittest.TestCase):
+    def test_stale_result_is_not_reused_when_worker_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/'result.json'
+            output.write_text('{"observations": []}',encoding='utf-8')
+            with self.assertRaises(VisionAnalyzerError):
+                run_vision_analyzer(['vision'],'source',output,10,start_sec=0,end_sec=10,
+                    interval_sec=1,runner=lambda *args,**kwargs:SimpleNamespace(returncode=0,stderr=''))
+            self.assertFalse(output.exists())
+
+    def test_nonfinite_observation_cannot_enter_broadcast_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/'result.json'
+            def runner(*args,**kwargs):
+                output.write_text(json.dumps({'observations':[{'kind':'VISIBLE','start_sec':float('nan'),
+                    'end_sec':2,'payload':{}}]}),encoding='utf-8')
+                return SimpleNamespace(returncode=0,stderr='')
+            with self.assertRaises(VisionAnalyzerError):
+                run_vision_analyzer(['vision'],'source',output,10,start_sec=0,end_sec=10,
+                    interval_sec=1,runner=runner)
+
     def test_external_observations_are_validated_on_the_requested_source_range(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.json"

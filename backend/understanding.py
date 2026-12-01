@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
+from .environment import find_tool
 import subprocess
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -17,7 +19,8 @@ class PreprocessPlan:
     source_path: str
     output_directory: str
     audio_tracks: int
-    frame_interval_sec: float
+    frame_interval_sec: float | None
+    extract_frames: bool = True
 
 
 @dataclass(frozen=True)
@@ -33,7 +36,7 @@ def validate_preprocess(plan: PreprocessPlan) -> None:
         raise UnderstandingError("원본 파일 경로가 필요합니다.")
     if plan.audio_tracks < 0:
         raise UnderstandingError("오디오 트랙 수는 음수일 수 없습니다.")
-    if plan.frame_interval_sec <= 0:
+    if plan.extract_frames and (plan.frame_interval_sec is None or plan.frame_interval_sec <= 0):
         raise UnderstandingError("프레임 샘플 간격은 측정된 양수여야 합니다.")
 
 
@@ -50,11 +53,11 @@ def build_preprocess_commands(plan: PreprocessPlan, ffmpeg: str = "ffmpeg") -> d
         ffmpeg, "-hide_banner", "-y", "-i", plan.source_path,
         "-vf", f"fps=1/{plan.frame_interval_sec}", "-q:v", "3", str(output / "frames" / "frame-%08d.jpg"),
     ]
-    return {"audio": audio, "frames": frames}
+    return {"audio": audio, **({"frames": frames} if plan.extract_frames else {})}
 
 
 def execute_preprocess(plan: PreprocessPlan, runner: Callable = subprocess.run) -> dict:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise UnderstandingError("ffmpeg가 설치되어 있지 않습니다.")
     output = Path(plan.output_directory).expanduser().resolve()
@@ -162,17 +165,29 @@ def _merge_precision_ranges(ranges: list[dict]) -> list[dict]:
 
 
 def validate_transcript_segments(raw_segments: list[dict], duration_sec: float) -> list[dict]:
+    if not math.isfinite(float(duration_sec)) or duration_sec <= 0:
+        raise UnderstandingError("원본 길이는 유한한 양수여야 합니다.")
     result = []
     for value in raw_segments:
         start, end = float(value["start_sec"]), float(value["end_sec"])
         confidence = value.get("confidence")
-        if start < 0 or end <= start or end > duration_sec:
+        if not all(map(math.isfinite, (start, end))) or start < 0 or end <= start or end > duration_sec:
             raise UnderstandingError("자막 구간이 원본 시간 범위를 벗어났습니다.")
         if confidence is not None and not 0 <= float(confidence) <= 1:
             raise UnderstandingError("자막 신뢰도는 0과 1 사이여야 합니다.")
         words = value.get("words", [])
-        if any(float(word["start_sec"]) < start or float(word["end_sec"]) > end for word in words):
-            raise UnderstandingError("단어 타임스탬프가 자막 구간을 벗어났습니다.")
+        previous_start = start
+        for word in words:
+            try:
+                word_start, word_end = float(word['start_sec']), float(word['end_sec'])
+            except (KeyError, TypeError, ValueError) as error:
+                raise UnderstandingError("단어 타임스탬프를 읽을 수 없습니다.") from error
+            if (not all(map(math.isfinite, (word_start, word_end)))
+                    or word_start < start or word_end > end or word_end < word_start):
+                raise UnderstandingError("단어 타임스탬프가 잘못되었거나 자막 구간을 벗어났습니다.")
+            if word_start < previous_start:
+                raise UnderstandingError("단어 타임스탬프가 대사 순서와 일치하지 않습니다.")
+            previous_start = word_start
         result.append({
             "track_index": int(value.get("track_index", 0)), "start_sec": start, "end_sec": end,
             "speaker_tag": str(value.get("speaker_tag", "UNKNOWN")), "text": str(value["text"]).strip(),

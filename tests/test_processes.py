@@ -7,6 +7,18 @@ from backend.processes import ProcessSupervisor
 
 
 class ProcessSupervisorTest(unittest.TestCase):
+    def test_worker_stdin_is_closed_independently_of_parent_control_pipe(self):
+        result = ProcessSupervisor().runner('stdin', threading.Event())(
+            [sys.executable, '-c', "import sys; print(repr(sys.stdin.read()))"],
+            capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.stdout.strip(), "''")
+
+    def test_utf8_tool_output_does_not_depend_on_windows_codepage(self):
+        result = ProcessSupervisor().runner('unicode', threading.Event())(
+            [sys.executable, '-c', "import sys; sys.stdout.buffer.write('한글 영상'.encode('utf-8'))"],
+            capture_output=True, text=True, check=False)
+        self.assertEqual(result.stdout, '한글 영상')
+
     def test_cancel_terminates_the_running_child_process(self):
         supervisor = ProcessSupervisor()
         cancelled = threading.Event()

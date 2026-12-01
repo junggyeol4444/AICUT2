@@ -2,10 +2,66 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import math
+import hashlib
+import json
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from fractions import Fraction
+from .timeline_clock import cut_frame_clock
+from .visual_effects import output_span, playback_rate
 
 
 class SubtitleError(ValueError):
     pass
+
+
+def align_for_subtitles(cuts, transcript, source, configuration, directory, runner):
+    """Re-align only speech used by this output; preserve all original STT checkpoints."""
+    import json
+    from .understanding import validate_transcript_segments
+    active = [c for c in cuts if c.get('pacing_mode') != 'CUT']
+    segments = [row for row in transcript if any(row['start_sec'] < c['source_end_sec']
+                and row['end_sec'] > c['source_start_sec'] for c in active)]
+    if not segments:
+        return []
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    request, result_path = directory/'request.json', directory/'aligned.json'
+    ordered = sorted(transcript, key=lambda row: (row.get('track_index', 0), row['start_sec'], row['end_sec']))
+    contexts = []
+    for segment in segments:
+        same_track = [row for row in ordered if row.get('track_index', 0) == segment.get('track_index', 0)]
+        if segment.get('recognition_context_sec'):
+            first, last = segment['recognition_context_sec']
+            same_track = [row for row in same_track if row['start_sec'] >= first and row['end_sec'] <= last]
+        index = same_track.index(segment)
+        contexts.append(same_track[max(0, index-1):index+2])
+    request.write_text(json.dumps({**configuration, 'source': source, 'segments': segments,
+                                  'contexts': contexts}, ensure_ascii=False), encoding='utf-8')
+    result_path.unlink(missing_ok=True)
+    command = [configuration['python_executable'], '-X', 'utf8', str(Path(__file__).with_name('alignment_worker.py')),
+               '--input', str(request), '--output', str(result_path)]
+    result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
+    if result.returncode or not result_path.is_file():
+        raise SubtitleError('자막 음성 정렬에 실패했습니다. ' + (result.stderr or '')[-2000:])
+    aligned = json.loads(result_path.read_text(encoding='utf-8'))['segments']
+    if (len(aligned) != len(segments) or any(
+            any(a.get('original_'+k, a.get(k)) != b.get(k) for k in ('start_sec', 'end_sec'))
+            or a.get('text') != b.get('text')
+            or (not a.get('words') and a.get('timing_basis') != 'asr_fallback') for a, b in zip(aligned, segments))):
+        raise SubtitleError('자막 정렬 결과가 기존 대사와 일치하지 않습니다.')
+    for row, context in zip(aligned, contexts):
+        if row['start_sec'] < min(r['start_sec'] for r in context) or row['end_sec'] > max(r['end_sec'] for r in context):
+            raise SubtitleError('정렬 결과가 확인한 앞뒤 음성 구간을 벗어났습니다.')
+    validated = validate_transcript_segments(aligned, max(s['end_sec'] for context in contexts for s in context))
+    for row, evidence in zip(validated, aligned):
+        for key in ('timing_basis', 'alignment_warning', 'alignment_context_sec'):
+            if key in evidence:
+                row[key] = evidence[key]
+    for row, original in zip(validated, segments):
+        if original.get('recognition_warning'):
+            row['recognition_warning'] = original['recognition_warning']
+    return validated
 
 
 @dataclass(frozen=True)
@@ -15,6 +71,21 @@ class AssStyle:
     primary_color: str
     outline_color: str
     margin_v: int
+    alignment: int = 2
+    margin_l: int = 40
+    margin_r: int = 40
+    outline: float = 2
+    shadow: float = 0
+    bold: bool = False
+    fade_in_ms: int = 0
+    fade_out_ms: int = 0
+    position_x: float | None = None
+    position_y: float | None = None
+    max_phrase_characters: int = 24
+    animation: str = 'none'
+    animation_ms: int = 0
+    pop_scale_percent: float = 100
+    slide_px: float = 0
 
     @classmethod
     def from_dict(cls, value: dict) -> "AssStyle":
@@ -24,23 +95,179 @@ class AssStyle:
         size, margin = int(value["font_size"]), int(value["margin_v"])
         if not str(value["font_name"]).strip() or size <= 0 or margin < 0:
             raise SubtitleError("ASS 스타일의 폰트, 크기 또는 여백이 올바르지 않습니다.")
-        return cls(str(value["font_name"]).strip(), size, str(value["primary_color"]),
-                   str(value["outline_color"]), margin)
+        import re, math
+        font=str(value['font_name']).strip()
+        if any(c in font for c in ',\n\r{}'): raise SubtitleError('폰트 이름에 제어 문자를 사용할 수 없습니다.')
+        for key in ('primary_color','outline_color'):
+            if not re.fullmatch(r'&H[0-9A-Fa-f]{8}',str(value[key])): raise SubtitleError('자막 색상은 ASS 색상값이어야 합니다.')
+        alignment=int(value.get('alignment',2))
+        left,right=int(value.get('margin_l',40)),int(value.get('margin_r',40))
+        outline,shadow=float(value.get('outline',2)),float(value.get('shadow',0))
+        if alignment not in range(1,10) or min(left,right,outline,shadow)<0 or not all(map(math.isfinite,(outline,shadow))):
+            raise SubtitleError('자막 위치·외곽선·그림자 설정이 올바르지 않습니다.')
+        fade_in,fade_out=int(value.get('fade_in_ms',0)),int(value.get('fade_out_ms',0))
+        if min(fade_in,fade_out)<0: raise SubtitleError('자막 페이드 시간은 음수일 수 없습니다.')
+        phrase_limit=value.get('max_phrase_characters',24)
+        if type(phrase_limit) is not int or phrase_limit<1:
+            raise SubtitleError('자막 한 묶음의 글자 수는 1 이상의 정수여야 합니다.')
+        position = (value.get('position_x'), value.get('position_y'))
+        if any(v is not None for v in position):
+            if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0 for v in position):
+                raise SubtitleError('자막의 가로·세로 위치를 모두 유효한 숫자로 입력하세요.')
+            for coordinate, dimension in zip(position, ('reference_width','reference_height')):
+                if dimension in value and coordinate > float(value[dimension]):
+                    raise SubtitleError('자막 위치가 기준 화면 범위를 벗어났습니다.')
+        animation = value.get('animation', 'none')
+        if animation not in ('none', 'pop', 'slide_up'):
+            raise SubtitleError('자막 등장 효과는 없음·팝·아래에서 올라오기 중에서 선택하세요.')
+        animation_ms = value.get('animation_ms', 0)
+        scale_from = value.get('pop_scale_percent', 100)
+        slide = value.get('slide_px', 0)
+        if (type(animation_ms) is not int or animation_ms < 0 or type(scale_from) not in (int, float)
+                or not math.isfinite(scale_from) or not 1 <= scale_from <= 400
+                or type(slide) not in (int, float) or not math.isfinite(slide) or slide < 0):
+            raise SubtitleError('자막 등장 효과의 시간·크기·이동 거리가 올바르지 않습니다.')
+        if animation != 'none' and animation_ms == 0:
+            raise SubtitleError('자막 등장 효과에는 0보다 긴 시간이 필요합니다.')
+        if animation == 'slide_up' and (position[0] is None or slide <= 0):
+            raise SubtitleError('아래에서 올라오는 자막에는 자막 위치와 이동 거리가 필요합니다.')
+        return cls(font,size,str(value['primary_color']),str(value['outline_color']),margin,
+                   alignment,left,right,outline,shadow,bool(value.get('bold',False)),fade_in,fade_out,*position,
+                   max_phrase_characters=phrase_limit, animation=animation, animation_ms=animation_ms,
+                   pop_scale_percent=float(scale_from), slide_px=float(slide))
 
 
-def _time(seconds: float) -> str:
-    centiseconds = round(float(seconds) * 100)
+def _centiseconds(seconds: float, *, start: bool = False) -> int:
+    # Timeline subtraction and CTC stride arithmetic leave binary-float noise
+    # around exact centiseconds. Normalize at nanosecond precision before the
+    # directed rounding; real sub-centisecond onsets still round inward.
+    precise = Decimal(str(seconds)).quantize(Decimal('0.000000001'))
+    return int((precise * 100).to_integral_value(
+        rounding=ROUND_CEILING if start else ROUND_FLOOR))
+
+
+def _time(seconds: float, *, start: bool = False) -> str:
+    # ASS stores centiseconds. Keep the serialized cue inside its measured interval.
+    centiseconds = _centiseconds(seconds, start=start)
     hours, remainder = divmod(centiseconds, 360000)
     minutes, remainder = divmod(remainder, 6000)
     secs, fraction = divmod(remainder, 100)
     return f"{hours}:{minutes:02d}:{secs:02d}.{fraction:02d}"
 
 
-def build_output_cues(cuts: list[dict], transcript: list[dict]) -> tuple[list[dict], float]:
+def _spoken_cues(segment, cut_start, cut_end, max_phrase_characters=24):
+    """Reveal measured words at their onset; never show the rest of a sentence early."""
+    words = segment.get('words') or []
+    if not words:
+        return [{'start_sec': segment['start_sec'], 'end_sec': segment['end_sec'],
+                 'text': segment.get('text', ''), 'timing_basis': 'segment_only'}]
+    valid = []
+    sentence, cursor = str(segment.get('text', '')), 0
+    for word in words:
+        try:
+            start, end = float(word['start_sec']), float(word['end_sec'])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SubtitleError('단어별 자막 시간이 올바르지 않습니다.') from exc
+        if not math.isfinite(start) or not math.isfinite(end) or end < start:
+            raise SubtitleError('단어별 자막 시간이 올바르지 않습니다.')
+        text = str(word.get('word', '')).strip()
+        # Whisper/WhisperX can split a Korean word into multiple timed pieces.
+        # Recover only spacing from the sentence, never untimed missing speech.
+        position = sentence.find(text, cursor) if text else -1
+        separator = ' '
+        if position >= 0:
+            between = sentence[cursor:position]
+            if not between:
+                separator = ''
+            elif between.isspace():
+                separator = ' '
+            cursor = position + len(text)
+        if text and end > start and start < cut_end and end > cut_start:
+            # A word already being spoken at the cut must remain visible.
+            # Exclude earlier completed words, but clip this overlapping word.
+            valid.append((max(start, cut_start), min(end, cut_end), (separator, text)))
+    valid.sort(key=lambda w: w[0])
+    groups = []
+    for start, end, text in valid:
+        if groups and groups[-1][0] == start:
+            groups[-1][1] = max(groups[-1][1], end)
+            groups[-1][2].append(text)
+        else:
+            groups.append([start, end, [text]])
+    prefix, cues, layout_group = '', [], 0
+    for i, (start, end, texts) in enumerate(groups):
+        # CTC emits narrow acoustic peaks, not readable display durations. Keep
+        # already spoken words visible until the next onset in this utterance.
+        # Reset by layout width, not every small gap between acoustic peaks.
+        incoming = ''.join(separator+text for separator, text in texts)
+        if prefix and len(prefix) + len(incoming) > max_phrase_characters:
+            prefix = ''
+            layout_group += 1
+        for separator, text in texts:
+            prefix += (separator if prefix else '') + text
+        finish = min(cut_end, groups[i+1][0]) if i+1 < len(groups) else end
+        if i+1 == len(groups) and segment.get('timing_basis') in ('offline_ctc_alignment', 'partial_ctc_alignment'):
+            # A CTC peak marks a sound, not a readable display duration. Retain
+            # the already-spoken final phrase within its existing utterance;
+            # do not invent a global delay or show the next phrase early.
+            finish = min(cut_end, max(end, float(segment['end_sec'])))
+        if finish > start:
+            cues.append({'start_sec': start, 'end_sec': finish, 'text': prefix,
+                         'timing_basis': 'word_onset', '_layout_group': layout_group})
+    # Reserve the final line width so earlier words don't jump sideways every
+    # time a new word appears. The reserved suffix is fully transparent in ASS.
+    layouts = {cue['_layout_group']: cue['text'] for cue in cues}
+    for cue in cues:
+        cue['layout_text'] = layouts[cue.pop('_layout_group')]
+    return cues
+
+
+def default_subtitle_style(height=1080):
+    """Readable presentation preset; not a learned timing/quality threshold."""
+    return {'font_name': 'Malgun Gothic', 'font_size': round(height * .056),
+            'primary_color': '&H00FFFFFF', 'outline_color': '&H00000000',
+            'margin_v': round(height * .15), 'margin_l': round(height * .09),
+            'margin_r': round(height * .09), 'outline': height / 270,
+            'shadow': height / 1080, 'bold': True}
+
+
+def scale_subtitle_style(style, width, height):
+    """Keep a reviewed caption design proportional across output resolutions."""
+    if 'reference_width' not in style and 'reference_height' not in style:
+        return dict(style)
+    dimensions = [style.get('reference_width'), style.get('reference_height'), width, height]
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in dimensions):
+        raise SubtitleError('자막 기준 해상도와 출력 해상도는 양수여야 합니다.')
+    if style.get('position_x') is not None or style.get('position_y') is not None:
+        AssStyle.from_dict(style)
+    x, y = width / style['reference_width'], height / style['reference_height']
+    result = dict(style)
+    for key, ratio in [('font_size', y), ('margin_v', y), ('margin_l', x), ('margin_r', x),
+                       ('position_x', x), ('position_y', y)]:
+        if key in result and result[key] is not None:
+            result[key] = round(float(result[key]) * ratio)
+    result['font_size'] = max(1, result['font_size'])
+    for key in ('outline', 'shadow'):
+        if key in result:
+            result[key] = float(result[key]) * y
+    if 'slide_px' in result:
+        result['slide_px'] = float(result['slide_px']) * y
+    result.update(reference_width=width, reference_height=height)
+    return result
+
+
+def build_output_cues(cuts: list[dict], transcript: list[dict], *, frame_rate=None, max_phrase_characters=24) -> tuple[list[dict], float]:
     """Map source-timeline transcript segments onto a non-linear output timeline."""
     cues: list[dict] = []
+    if type(max_phrase_characters) is not int or max_phrase_characters<1:
+        raise SubtitleError('자막 한 묶음의 글자 수는 1 이상의 정수여야 합니다.')
     output_offset = 0.0
     ordered_cuts = sorted(cuts, key=lambda item: int(item["sequence_order"]))
+    try:
+        clock = cut_frame_clock(ordered_cuts, frame_rate)
+    except ValueError as error:
+        raise SubtitleError(str(error)) from error
+    active_index, total_frames = 0, 0
     ordered_transcript = sorted(
         transcript, key=lambda item: (float(item["start_sec"]), int(item.get("track_index", 0))),
     )
@@ -48,52 +275,260 @@ def build_output_cues(cuts: list[dict], transcript: list[dict]) -> tuple[list[di
         if cut.get("pacing_mode") == "CUT":
             continue
         cut_start, cut_end = float(cut["source_start_sec"]), float(cut["source_end_sec"])
-        if cut_start < 0 or cut_end <= cut_start:
+        if not all(map(math.isfinite, (cut_start, cut_end))) or cut_start < 0 or cut_end <= cut_start:
             raise SubtitleError("자막을 배치할 컷의 원본 시간 범위가 올바르지 않습니다.")
+        rate = playback_rate(cut)
+        output_cut_duration = float(Fraction(clock[1][active_index], 1)/clock[0]) if clock else output_span(cut)
+        output_cut_end = float(Fraction(total_frames+clock[1][active_index], 1)/clock[0]) if clock else output_offset+output_cut_duration
         for segment in ordered_transcript:
             segment_start = float(segment["start_sec"])
             segment_end = float(segment["end_sec"])
+            if not all(map(math.isfinite, (segment_start, segment_end))) or segment_start < 0 or segment_end <= segment_start:
+                raise SubtitleError("대사의 원본 시간 범위가 올바르지 않습니다.")
             overlap_start, overlap_end = max(cut_start, segment_start), min(cut_end, segment_end)
             if overlap_end <= overlap_start:
                 continue
-            text = str(segment.get("text", "")).strip()
-            if not text:
-                continue
-            cues.append({
-                "start_sec": output_offset + overlap_start - cut_start,
-                "end_sec": output_offset + overlap_end - cut_start,
-                "speaker_tag": segment.get("speaker_tag", "UNKNOWN"),
-                "text": text,
-                "source_start_sec": overlap_start,
-                "source_end_sec": overlap_end,
-                "cut_id": cut.get("cut_id"),
-            })
-        output_offset += cut_end - cut_start
+            for spoken in _spoken_cues(segment, cut_start, cut_end,max_phrase_characters):
+                start, end = max(overlap_start, spoken['start_sec']), min(overlap_end, spoken['end_sec'])
+                # A slowed cut plays its source words later; map through the rate.
+                end = min(end, cut_start+output_cut_duration*rate)
+                text = str(spoken['text']).strip()
+                if not text or end <= start:
+                    continue
+                cues.append({
+                    "start_sec": output_offset + (start - cut_start) / rate,
+                    "end_sec": min(output_cut_end, output_offset + (end - cut_start) / rate),
+                    "speaker_tag": segment.get("speaker_tag", "UNKNOWN"),
+                    "text": text, "timing_basis": spoken['timing_basis'],
+                    "layout_text": spoken.get('layout_text', text),
+                    "source_start_sec": start, "source_end_sec": end,
+                    "cut_id": cut.get("cut_id", cut["sequence_order"]),
+                    **({'scene_role': cut['scene_role']} if isinstance(cut.get('scene_role'), str) else {}),
+                })
+        if clock:
+            total_frames += clock[1][active_index]
+            output_offset = float(Fraction(total_frames, 1)/clock[0])
+        else:
+            output_offset += output_span(cut)
+        active_index += 1
     cues.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
     return cues, output_offset
 
 
+def _continues_phrase(cue, following):
+    return (bool(cue.get('layout_text'))
+            and cue['layout_text'] == following.get('layout_text')
+            and cue.get('cut_id') == following.get('cut_id')
+            and cue.get('speaker_tag') == following.get('speaker_tag')
+            and str(following.get('text','')).startswith(str(cue.get('text','')))
+            and Decimal(str(cue['end_sec'])).quantize(Decimal('0.000000001'))
+                == Decimal(str(following['start_sec'])).quantize(Decimal('0.000000001')))
+
+
+def _phrase_groups(cues):
+    groups = []
+    first = 0
+    for index, cue in enumerate(cues):
+        if index + 1 < len(cues) and _continues_phrase(cue, cues[index + 1]):
+            continue
+        groups.append((first, index))
+        first = index + 1
+    return groups
+
+
+def _dialogue_ticks(cues, index):
+    cue = cues[index]
+    following = cues[index + 1] if index + 1 < len(cues) else None
+    continuation = following is not None and _continues_phrase(cue, following)
+    start = _centiseconds(float(cue['start_sec']), start=True)
+    end = _centiseconds(float(cue['end_sec']), start=continuation)
+    if continuation:
+        end = min(end, _centiseconds(float(following['end_sec'])))
+    return start, end
+
+
+def _displayed_phrase_groups(cues):
+    # ASS cannot display a dialogue shorter than one serialized tick.
+    return [(first, last) for first, last in _phrase_groups(cues)
+            if any(end > start for start, end in
+                   (_dialogue_ticks(cues, i) for i in range(first, last + 1)))]
+
+
+def subtitle_phrase_input(cues):
+    """Describe consecutive growing-word cues as stable, independent phrases."""
+    if not isinstance(cues, list) or any(not isinstance(cue, dict) for cue in cues):
+        raise SubtitleError('자막 구절 목록이 올바르지 않습니다.')
+    previous_start = -1.0
+    for cue in cues:
+        try:
+            start, end = float(cue['start_sec']), float(cue['end_sec'])
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise SubtitleError('자막 구절 시각이 올바르지 않습니다.') from error
+        if (not all(map(math.isfinite, (start, end))) or start < 0 or end <= start or start < previous_start
+                or not str(cue.get('text', '')).strip()):
+            raise SubtitleError('자막 구절은 시작 시간 순서와 유효한 대사가 필요합니다.')
+        previous_start = start
+    result = []
+    fields = ('start_sec', 'end_sec', 'source_start_sec', 'source_end_sec', 'text',
+              'layout_text', 'speaker_tag', 'cut_id')
+    for ordinal, (first, last) in enumerate(_displayed_phrase_groups(cues)):
+        # Include each cue and occurrence, not just the visible text. A plan
+        # prepared before timing, words or cut order changed must not be reused.
+        evidence = [{key: cue.get(key) for key in fields} for cue in cues[first:last + 1]]
+        try:
+            raw = json.dumps([ordinal, evidence], sort_keys=True, ensure_ascii=False,
+                             allow_nan=False, separators=(',', ':'))
+        except (TypeError, ValueError) as error:
+            raise SubtitleError('자막 구절 근거를 확인할 수 없습니다.') from error
+        # Layout includes transparent future words. Only lines that survived
+        # ASS time quantization are evidence for the styling decision.
+        displayed = [(i, start, end) for i in range(first, last + 1)
+                     for start, end in [_dialogue_ticks(cues, i)] if end > start]
+        first, start_tick, _ = displayed[0]
+        last, _, end_tick = displayed[-1]
+        phrase = {'phrase_id': 'phrase-' + hashlib.sha256(raw.encode('utf-8')).hexdigest(),
+                  'text': str(cues[last]['text']).strip(),
+                  'start_sec': start_tick / 100, 'end_sec': end_tick / 100}
+        speaker = cues[first].get('speaker_tag')
+        if isinstance(speaker, str):
+            phrase['speaker_tag'] = speaker
+        if isinstance(cues[first].get('scene_role'), str):
+            phrase['scene_role'] = cues[first]['scene_role']
+        source_start, source_end = cues[first].get('source_start_sec'), cues[last].get('source_end_sec')
+        if (type(source_start) in (int, float) and type(source_end) in (int, float)
+                and math.isfinite(source_start) and math.isfinite(source_end) and 0 <= source_start < source_end):
+            phrase.update(source_start_sec=source_start, source_end_sec=source_end)
+        result.append(phrase)
+    return result
+
+
+def _phrase_fade(start, end, phrase_start, phrase_end, fade_in_ms, fade_out_ms):
+    """Clip one phrase-wide opacity envelope to an ASS event without restarting it."""
+    duration=(phrase_end-phrase_start)*1000
+    scale=min(1,duration/(fade_in_ms+fade_out_ms))
+    fade_in,fade_out=fade_in_ms*scale,fade_out_ms*scale
+    first,last=(start-phrase_start)*1000,(end-phrase_start)*1000
+    out_start=duration-fade_out
+    def alpha(at):
+        if fade_in and at<fade_in:return round(255*(1-max(0,at)/fade_in))
+        if fade_out and at>out_start:return round(255*min(1,(at-out_start)/fade_out))
+        return 0
+    middle=alpha(last) if last<=fade_in else alpha(first) if first>=out_start else 0
+    length=round(last-first)
+    in_end=max(0,min(length,round(fade_in-first)))
+    out_begin=max(in_end,min(length,round(out_start-first)))
+    return r'{\fade('+f'{alpha(first)},{middle},{alpha(last)},0,{in_end},{out_begin},{length}' + ')}'
+
+
 def write_ass_subtitles(
     cues: list[dict], style_profile: dict, output_path: str | Path, duration_sec: float,
-    width: int = 1920, height: int = 1080,
+    width: int = 1920, height: int = 1080, *, learned_style_plan=None,
+    reviewed_subtitle_observations=None, style_profile_is_confirmed=True,
 ) -> str:
     """Create an ASS file from output-timeline cues and a measured channel style profile."""
-    style = AssStyle.from_dict(style_profile)
+    style = AssStyle.from_dict(scale_subtitle_style(style_profile, width, height))
+    if style.position_x is not None and (style.position_x > width or style.position_y > height):
+        raise SubtitleError('자막 위치가 출력 화면 범위를 벗어났습니다.')
+    if not math.isfinite(float(duration_sec)) or float(duration_sec) <= 0:
+        raise SubtitleError("자막 영상 길이는 유한한 양수여야 합니다.")
     previous_start = -1.0
     dialogue = []
     for cue in cues:
+        start,end=float(cue['start_sec']),float(cue['end_sec'])
+        if not all(map(math.isfinite,(start,end))) or start<0 or end<=start or end>float(duration_sec) or start<previous_start:
+            raise SubtitleError('자막 큐는 완성본 시간 범위 안에서 시작 시간 순으로 정렬되어야 합니다.')
+        previous_start=start
+    if type(style_profile_is_confirmed) is not bool:
+        raise SubtitleError('사용자가 확인한 자막 설정 여부가 올바르지 않습니다.')
+    groups = _phrase_groups(cues)
+    cue_styles = [('Default', style) for _ in cues]
+    named_styles = [('Default', style)]
+    if learned_style_plan is not None and not style_profile_is_confirmed:
+        from .learned_subtitle_style import (LearnedSubtitleError, projected_subtitle_style,
+                                             validate_subtitle_choices)
+        if (not isinstance(learned_style_plan, dict)
+                or learned_style_plan.get('mode') not in ('planned', 'default')
+                or not isinstance(reviewed_subtitle_observations, list)):
+            raise SubtitleError('확인한 자막 관찰과 구절 선택이 필요합니다.')
+        phrases = subtitle_phrase_input(cues)
+        try:
+            choices = validate_subtitle_choices(reviewed_subtitle_observations,
+                [phrase['phrase_id'] for phrase in phrases], learned_style_plan.get('choices'))
+            observations = {item['id']: item for item in reviewed_subtitle_observations}
+            selected = {}
+            for (first, last), choice in zip(_displayed_phrase_groups(cues), choices):
+                identity = choice['observation_id']
+                if identity is None:
+                    continue
+                if identity not in selected:
+                    # Rebuild from explicitly supplied approved evidence, not
+                    # from arbitrary numeric values returned by the model.
+                    projected = projected_subtitle_style(observations[identity], style_profile, width, height)
+                    candidate = AssStyle.from_dict(projected['style'])
+                    if candidate.font_name != style.font_name:
+                        raise SubtitleError('확인되지 않은 원본 폰트를 사용할 수 없습니다.')
+                    name = f'Learned{len(selected) + 1}'
+                    selected[identity] = (name, candidate)
+                    named_styles.append((name, candidate))
+                for member in range(first, last + 1):
+                    cue_styles[member] = selected[identity]
+        except (LearnedSubtitleError, TypeError, KeyError) as error:
+            raise SubtitleError('자막 관찰 계획을 적용할 수 없습니다. 기본 설정을 확인하세요.') from error
+    phrase_bounds={}
+    if any(value.fade_in_ms or value.fade_out_ms or value.animation != 'none' for _, value in named_styles):
+        for first, last in groups:
+            bounds=(_centiseconds(float(cues[first]['start_sec']),start=True)/100,
+                    _centiseconds(float(cues[last]['end_sec']))/100)
+            for member in range(first,last+1):phrase_bounds[member]=bounds
+    for cue_index, cue in enumerate(cues):
+        style_name, cue_style = cue_styles[cue_index]
         start, end = float(cue["start_sec"]), float(cue["end_sec"])
-        if start < 0 or end <= start or end > float(duration_sec) or start < previous_start:
-            raise SubtitleError("자막 큐는 완성본 시간 범위 안에서 시작 시간 순으로 정렬되어야 합니다.")
-        previous_start = start
         text = str(cue.get("text", "")).strip().replace("\n", r"\N")
         if not text:
             raise SubtitleError("빈 자막 큐는 저장할 수 없습니다.")
+        layout = str(cue.get('layout_text', cue['text'])).strip().replace("\n", r"\N")
+        if layout.startswith(text) and len(layout) > len(text):
+            text += r'{\alpha&HFF&}' + layout[len(text):]
+        # A growing phrase is one continuous display. Rounding the old word's
+        # end down and the next onset up inserts a blank 10ms interval. Retain
+        # only the already-spoken prefix until the next serialized onset, within
+        # the same cut/layout; isolated cues still round inward.
+        # A sub-centisecond cue cannot be represented without inventing extra time.
+        start_tick, end_tick = _dialogue_ticks(cues, cue_index)
+        if end_tick <= start_tick:
+            continue
+        serialized_start, serialized_end = _time(start_tick / 100), _time(end_tick / 100)
         speaker = str(cue.get("speaker_tag", "UNKNOWN")).strip() or "UNKNOWN"
-        dialogue.append(f"Dialogue: 0,{_time(start)},{_time(end)},Default,{speaker},0,0,0,,{text}")
+        if cue_style.fade_in_ms or cue_style.fade_out_ms:
+            text=_phrase_fade(start_tick/100,end_tick/100,*phrase_bounds[cue_index],
+                             cue_style.fade_in_ms,cue_style.fade_out_ms) + text
+        moved = False
+        if cue_style.animation != 'none':
+            # One entrance per phrase. Later events of a growing phrase continue
+            # the same motion from where it is at their start instead of restarting.
+            elapsed = round((start_tick / 100 - phrase_bounds[cue_index][0]) * 1000)
+            remaining = cue_style.animation_ms - elapsed
+            if remaining > 0:
+                progress = elapsed / cue_style.animation_ms
+                if cue_style.animation == 'pop':
+                    scale = cue_style.pop_scale_percent + (100 - cue_style.pop_scale_percent) * progress
+                    text = (r'{\fscx' + f'{scale:.4g}' + r'\fscy' + f'{scale:.4g}' + r'\t(0,' + f'{remaining}'
+                            + r',\fscx100\fscy100)}' + text)
+                else:
+                    y0 = cue_style.position_y + cue_style.slide_px * (1 - progress)
+                    text = (r'{\move(' + f'{cue_style.position_x:g},{y0:.4g},{cue_style.position_x:g},'
+                            f'{cue_style.position_y:g},0,{remaining}' + ')}' + text)
+                    moved = True
+        if cue_style.position_x is not None and not moved:
+            text = r'{\pos(' + f'{cue_style.position_x:g},{cue_style.position_y:g}' + ')}' + text
+        dialogue.append(f"Dialogue: 0,{serialized_start},{serialized_end},{style_name},{speaker},0,0,0,,{text}")
     output = Path(output_path).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     dialogue_text = "\n".join(dialogue)
+    style_text = '\n'.join(
+        f'Style: {name},{value.font_name},{value.font_size},{value.primary_color},{value.outline_color},'
+        f'{-1 if value.bold else 0},0,0,0,100,100,0,0,1,{value.outline},{value.shadow},{value.alignment},'
+        f'{value.margin_l},{value.margin_r},{value.margin_v},1' for name, value in named_styles)
     content = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {int(width)}
@@ -101,7 +536,7 @@ PlayResY: {int(height)}
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,OutlineColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Default,{style.font_name},{style.font_size},{style.primary_color},{style.outline_color},0,0,0,0,100,100,0,0,1,2,0,2,40,40,{style.margin_v},1
+{style_text}
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text

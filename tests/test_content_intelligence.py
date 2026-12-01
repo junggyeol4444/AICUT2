@@ -26,6 +26,8 @@ class ContentIntelligenceTest(unittest.TestCase):
             saved = database.save_youtube_reference(reference)
             references = database.list_youtube_references("reference-channel")
             patterns = database.list_production_patterns("STORY")
+            project=database.create_project({'file_path':'broadcast.mkv','name':'방송'})
+            self.assertEqual(database.analysis_input(project['project_id'])['production_patterns'],patterns)
         self.assertEqual(saved["video_id"], "youtube-video-one")
         self.assertTrue(saved["media_discarded"])
         self.assertEqual(references[0]["public_metrics"]["views"], 12000)
@@ -47,10 +49,34 @@ class ContentIntelligenceTest(unittest.TestCase):
         self.assertEqual(len(patterns), 1)
         self.assertEqual(patterns[0]["kind"], "PACING")
 
+    def test_youtube_video_url_forms_share_the_same_reference_identity(self):
+        links=['https://www.youtube.com/watch?v=abcdefghijk&t=40',
+               'https://youtu.be/abcdefghijk', 'https://youtube.com/shorts/abcdefghijk']
+        with tempfile.TemporaryDirectory() as directory:
+            database=Database(Path(directory)/'references.db')
+            saved=[]
+            for link in links:
+                payload={**self.reference(),'video_id':link}
+                saved.append(database.save_youtube_reference(validate_reference(payload)))
+            by_url={**self.reference(),'url':links[0]};by_url.pop('video_id')
+            self.assertEqual(validate_reference(by_url)['video_id'],'abcdefghijk')
+            self.assertEqual(len(database.list_youtube_references()),1)
+            self.assertEqual(len({item['reference_id'] for item in saved}),1)
+            self.assertEqual(saved[-1]['video_id'],'abcdefghijk')
+        with self.assertRaises(ReferenceError):
+            validate_reference({**self.reference(),'video_id':'abcdefghijk','url':'https://youtu.be/lmnopqrstuv'})
+        with self.assertRaises(ReferenceError):
+            validate_reference({**self.reference(),'video_id':'https://example.com/abcdefghijk'})
+
     def test_rejects_private_analytics_and_retained_media_paths_at_any_depth(self):
         for forbidden in (
             {"public_metrics": {"audience_retention": [1, .5]}},
             {"metadata": {"source_media_path": "/downloads/reference.mp4"}},
+            {"metadata": {"audienceRetention": [1,.5]}},
+            {"metadata": {"private": {"averageViewDuration": 90}}},
+            {"metadata": {"private": {"audienceWatchRatio": .7}}},
+            {"metadata": {"sourceMediaPath": "E:/reference.mp4"}},
+            {"metadata": {"originalVideoBase64": "data"}},
             {"patterns": [{"kind": "X", "title": "X", "description": "X", "confidence": .5,
                            "evidence": [{"download_path": "/tmp/video.mp4"}]}]},
         ):

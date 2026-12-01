@@ -5,9 +5,11 @@ import inspect
 import json
 import mimetypes
 import os
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Callable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -77,7 +79,7 @@ class YouTubeResumableClient:
         total = os.path.getsize(path)
         if total <= 0:
             raise UploadError("빈 영상 파일은 업로드할 수 없습니다.")
-        if resume_offset < 0 or resume_offset >= total or (resume_offset and not resume_session_url):
+        if resume_offset < 0 or resume_offset > total or (resume_offset and not resume_session_url):
             raise UploadError("저장된 resumable upload 진행 위치가 영상 범위를 벗어났습니다.")
         body = json.dumps({
             "snippet": {"title": title, "description": str(metadata.get("description", "")),
@@ -98,12 +100,28 @@ class YouTubeResumableClient:
             if checkpoint:
                 checkpoint(session_url, 0)
         sent = resume_offset
+        if resume_session_url:
+            if cancel_event and cancel_event.is_set():
+                raise UploadCancelled('사용자 요청으로 YouTube 업로드를 취소했습니다.')
+            # The server may have accepted bytes after the last local checkpoint.
+            response = self._open(Request(session_url, data=b'', method='PUT', headers={
+                'Authorization': f'Bearer {self.access_token}', 'Content-Length': '0',
+                'Content-Range': f'bytes */{total}',
+            }), allow_resume=True)
+            if getattr(response, 'code', getattr(response, 'status', None)) != 308:
+                self.progress(total, total)
+                return self._uploaded_video_id(response)
+            sent = self._accepted_offset(response, total)
+            if checkpoint:
+                checkpoint(session_url, sent)
         with open(path, "rb") as source:
             source.seek(sent)
             while sent < total:
                 if cancel_event and cancel_event.is_set():
                     raise UploadCancelled("사용자 요청으로 YouTube 업로드를 취소했습니다.")
                 chunk = source.read(min(self.chunk_size, total - sent))
+                if not chunk:
+                    raise UploadError('업로드 도중 영상 파일 길이가 변경됐습니다.')
                 end = sent + len(chunk) - 1
                 upload_request = Request(session_url, data=chunk, method="PUT", headers={
                     "Authorization": f"Bearer {self.access_token}", "Content-Type": "video/mp4",
@@ -111,17 +129,38 @@ class YouTubeResumableClient:
                 })
                 response = self._open(upload_request, allow_resume=True)
                 if getattr(response, "code", getattr(response, "status", None)) == 308:
-                    accepted = response.headers.get("Range", "").rsplit("-", 1)[-1]
-                    sent = int(accepted) + 1 if accepted.isdigit() else end + 1
-                    source.seek(sent)
+                    accepted = self._accepted_offset(response, total)
+                    if accepted > end + 1:
+                        raise UploadError('YouTube가 전송 범위를 벗어난 수신 위치를 반환했습니다.')
                     if checkpoint:
-                        checkpoint(session_url, sent)
+                        checkpoint(session_url, accepted)
+                    if accepted <= sent:
+                        raise TransientUploadError('YouTube가 새 데이터를 수신하지 않았습니다. 서버 상태를 확인한 뒤 재개합니다.')
+                    sent = accepted
+                    source.seek(sent)
                 else:
-                    sent = end + 1
+                    self.progress(total, total)
+                    return self._uploaded_video_id(response)
                 self.progress(sent, total)
+        raise TransientUploadError('전송한 영상의 완료 응답을 아직 받지 못했습니다. 서버 상태를 다시 확인합니다.')
+
+    @staticmethod
+    def _accepted_offset(response, total):
+        value = response.headers.get('Range')
+        if value is None:
+            return 0
+        match = re.fullmatch(r'bytes=0-(\d+)', value.strip())
+        if not match or not 0 <= int(match.group(1)) < total:
+            raise UploadError('YouTube 수신 범위 응답이 올바르지 않습니다.')
+        return int(match.group(1)) + 1
+
+    @staticmethod
+    def _uploaded_video_id(response):
         try:
             payload = json.loads(response.read().decode("utf-8"))
-            video_id = str(payload["id"])
+            video_id = payload['id']
+            if not isinstance(video_id, str) or not video_id.strip():
+                raise ValueError('missing id')
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise UploadError("YouTube 업로드 완료 응답에 video id가 없습니다.") from error
         return video_id
@@ -229,18 +268,52 @@ class UploadManager:
             raise ValueError("upload transient retry delay는 0보다 커야 합니다.")
         self.transient_base_delay_sec = transient_base_delay_sec
         self.transient_max_delay_sec = transient_max_delay_sec
+        self.recover_interrupted = recover_interrupted
         self.recovered_upload_ids = (
             self.database.recover_interrupted_uploads() if recover_interrupted else []
         )
 
-    def submit(self, upload_id: str) -> bool:
+    def submit(self, upload_id: str, *, due_at: datetime | None = None) -> bool:
         with self._lock:
             if upload_id in self._active:
                 return False
-            self._active.add(upload_id)
-            self._cancel[upload_id] = threading.Event()
-        self.executor.submit(self._run, upload_id)
+            job = self.database.upload_for_worker(upload_id)
+            if job['status'] not in ('QUEUED', 'RETRY_QUEUED') or not self._due(job, due_at):
+                return False
+            lease = self.database.upload_locks.try_acquire(upload_id)
+            if lease is None:
+                return False
+            try:
+                job = self.database.upload_for_worker(upload_id)
+                if job['status'] not in ('QUEUED', 'RETRY_QUEUED') or not self._due(job, due_at):
+                    lease.close()
+                    return False
+                self._active.add(upload_id)
+                self._cancel[upload_id] = threading.Event()
+                future = self.executor.submit(self._run, upload_id)
+            except BaseException:
+                self._active.discard(upload_id)
+                self._cancel.pop(upload_id, None)
+                lease.close()
+                raise
+        # Also releases jobs cancelled by shutdown before their worker started.
+        future.add_done_callback(lambda _future: self._release(upload_id, lease))
         return True
+
+    def _release(self, upload_id, lease):
+        with self._lock:
+            lease.close()
+            self._active.discard(upload_id)
+            self._cancel.pop(upload_id, None)
+
+    @staticmethod
+    def _due(job, moment):
+        if not job['retry_at'] or moment is None:
+            return True
+        deadline = datetime.fromisoformat(job['retry_at'])
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return deadline <= moment
 
     def cancel(self, upload_id: str) -> bool:
         with self._lock:
@@ -257,20 +330,14 @@ class UploadManager:
         if current.tzinfo is None:
             raise ValueError("업로드 재시도 기준 시각에는 timezone 정보가 필요합니다.")
         current = current.astimezone(timezone.utc)
+        if self.recover_interrupted:
+            self.database.recover_interrupted_uploads()
         submitted: list[str] = []
         skipped: list[str] = []
         for job in reversed(self.database.list_uploads(include_resume_state=True)):
             if job["status"] not in {"QUEUED", "RETRY_QUEUED"}:
                 continue
-            retry_at = job.get("retry_at")
-            if retry_at:
-                deadline = datetime.fromisoformat(retry_at)
-                if deadline.tzinfo is None:
-                    deadline = deadline.replace(tzinfo=timezone.utc)
-                if deadline.astimezone(timezone.utc) > current:
-                    skipped.append(job["upload_id"])
-                    continue
-            if self.submit(job["upload_id"]):
+            if self.submit(job["upload_id"], due_at=current):
                 submitted.append(job["upload_id"])
             else:
                 skipped.append(job["upload_id"])
@@ -278,16 +345,16 @@ class UploadManager:
 
     def _run(self, upload_id: str) -> None:
         try:
-            jobs = [
-                job for job in self.database.list_uploads(include_resume_state=True)
-                if job["upload_id"] == upload_id
-            ]
-            if not jobs:
-                raise KeyError(upload_id)
-            job = jobs[0]
+            job = self.database.upload_for_worker(upload_id)
             if job["status"] not in {"QUEUED", "RETRY_QUEUED"}:
-                raise UploadError(f"현재 상태에서는 업로드할 수 없습니다: {job['status']}")
+                # A queued worker may have been invalidated by re-editing, or
+                # completed by another request. Preserve that terminal result.
+                return
             started = self.database.set_upload_status(upload_id, "UPLOADING")
+            if job.get('file_identity'):
+                stat = Path(job['output_mp4_path']).stat()
+                if job['file_identity'] != {'size_bytes':stat.st_size,'modified_ns':stat.st_mtime_ns}:
+                    raise UploadError('검수한 영상 파일이 바뀌어 업로드를 중단했습니다.')
             event = self._cancel[upload_id]
             parameters = inspect.signature(self.client.upload).parameters
             kwargs = {"cancel_event": event} if "cancel_event" in parameters else {}
@@ -335,10 +402,6 @@ class UploadManager:
                 self.database.set_upload_status(upload_id, "FAILED", error_message=str(error))
             except KeyError:
                 pass
-        finally:
-            with self._lock:
-                self._active.discard(upload_id)
-                self._cancel.pop(upload_id, None)
 
     def cancel_all(self) -> int:
         with self._lock:

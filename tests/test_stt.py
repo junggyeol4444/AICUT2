@@ -9,6 +9,48 @@ from backend.stt import SttError, SttJob, build_stt_command, normalize_whisperx,
 
 
 class SttAdapterTest(unittest.TestCase):
+    def test_invalid_word_times_are_rejected_before_entering_the_timeline(self):
+        for start, end in [(float('nan'), 2), (1, float('inf')), (2, 1)]:
+            with self.subTest(start=start, end=end), self.assertRaises(SttError):
+                normalize_whisperx({'segments': [{'start': 0, 'end': 3, 'text': '대사',
+                    'words': [{'start': start, 'end': end, 'word': '대사'}]}]}, 0, 10)
+        with self.assertRaises(SttError):
+            normalize_whisperx({'segments': [{'start': 0, 'end': 3, 'text': '앞 뒤',
+                'words': [{'start': 2, 'end': 3, 'word': '앞'},
+                          {'start': 1, 'end': 2, 'word': '뒤'}]}]}, 0, 10)
+
+    def test_missing_word_times_are_recorded_without_inventing_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            def runner(command, **kwargs):
+                (output / 'track.json').write_text(json.dumps({'segments': [
+                    {'start': 0, 'end': 2, 'text': '앞 뒤', 'words': [
+                        {'start': 0, 'end': 1, 'word': '앞'}, {'word': '뒤'}]},
+                    {'start': 3, 'end': 4, 'text': '문장만', 'words': []},
+                ]}), encoding='utf-8')
+                return SimpleNamespace(returncode=0, stderr='')
+            result = transcribe_tracks(['whisperx'], ['track.wav'], 10, output, runner=runner)
+        self.assertEqual(result['timing_warnings'], [
+            {'track_index': 0, 'segment_index': 0, 'reason': 'missing_word_times', 'word_indices': [1]},
+            {'track_index': 0, 'segment_index': 1, 'reason': 'segment_times_only', 'word_indices': []},
+        ])
+        self.assertEqual(len(result['segments'][0]['words']), 1)
+
+    def test_native_whisperx_output_basename_and_stale_file_rejection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            def runner(command, **kwargs):
+                (output / 'chunk-track-00.json').write_text(json.dumps({'segments': [
+                    {'start': 0, 'end': 1, 'text': '새 결과', 'words': []}
+                ]}), encoding='utf-8')
+                return SimpleNamespace(returncode=0, stderr='')
+            result = transcribe_tracks(['whisperx'], ['chunk-track-00.wav'], 10, output, runner=runner)
+            self.assertEqual(result['segments'][0]['text'], '새 결과')
+            self.assertTrue((output / 'audio-track-00.json').is_file())
+            with self.assertRaises(SttError):
+                transcribe_tracks(['whisperx'], ['chunk-track-00.wav'], 10, output,
+                                  runner=lambda *a, **k: SimpleNamespace(returncode=0, stderr=''))
+
     def test_command_is_argument_array_with_optional_language(self):
         command = build_stt_command(
             ["python3", "-m", "whisperx"],

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import re
 import shutil
+from .environment import find_tool
 import subprocess
 import wave
 from array import array
@@ -96,7 +97,7 @@ def analyze_video(
         raise ValueError("frame_interval_sec must be positive")
     if start_sec < 0 or (end_sec is not None and end_sec <= start_sec):
         raise ValueError("video precision range must be positive")
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise AnalysisError("ffmpeg가 설치되어 있지 않습니다.")
     end_sec = duration_sec if end_sec is None else min(duration_sec, end_sec)

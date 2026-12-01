@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS events (
   project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
   summary TEXT NOT NULL,
   people_json TEXT NOT NULL DEFAULT '[]',
-  relations_json TEXT NOT NULL DEFAULT '[]'
+  relations_json TEXT NOT NULL DEFAULT '[]',
+  evidence_basis TEXT
 );
 
 CREATE TABLE IF NOT EXISTS event_mentions (
@@ -46,6 +47,13 @@ CREATE TABLE IF NOT EXISTS content_candidates (
   reviewed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS discovery_evaluations (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+  snapshot TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  evaluation_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS episodes (
   episode_id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
@@ -58,6 +66,23 @@ CREATE TABLE IF NOT EXISTS episodes (
   render_status TEXT NOT NULL DEFAULT 'PENDING',
   review_status TEXT NOT NULL DEFAULT 'PENDING',
   metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS rendered_caption_decisions (
+  episode_id TEXT NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  decision_json TEXT NOT NULL,
+  PRIMARY KEY (episode_id, ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS rendered_edit_clocks (
+  episode_id TEXT PRIMARY KEY REFERENCES episodes(episode_id) ON DELETE CASCADE,
+  output_path TEXT NOT NULL, size_bytes INTEGER NOT NULL, modified_ns INTEGER NOT NULL, clock_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS uploaded_edit_clocks (
+  upload_id TEXT PRIMARY KEY REFERENCES upload_jobs(upload_id) ON DELETE CASCADE,
+  clock_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS edit_timeline (
@@ -120,6 +145,11 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
   error_message TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS editing_styles (
+  style_id TEXT PRIMARY KEY,
+  profile_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS source_output_pairs (
@@ -224,6 +254,22 @@ CREATE TABLE IF NOT EXISTS pipeline_steps (
   PRIMARY KEY (project_id, step)
 );
 
+CREATE TABLE IF NOT EXISTS analysis_applications (
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  application_id TEXT NOT NULL,
+  details_json TEXT NOT NULL,
+  applied_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, application_id)
+);
+
+CREATE TABLE IF NOT EXISTS pacing_applications (
+  project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+  application_hash TEXT NOT NULL,
+  episode_ids_json TEXT NOT NULL,
+  applied_at TEXT NOT NULL,
+  PRIMARY KEY (project_id, application_hash)
+);
+
 CREATE TABLE IF NOT EXISTS analysis_observations (
   observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
@@ -296,3 +342,42 @@ CREATE INDEX IF NOT EXISTS idx_understanding_project_time ON understanding_windo
 CREATE INDEX IF NOT EXISTS idx_retrieval_candidate_score ON scene_retrieval_results(candidate_id, score DESC);
 CREATE INDEX IF NOT EXISTS idx_planning_versions_project ON planning_versions(project_id, version_number DESC);
 CREATE INDEX IF NOT EXISTS idx_runtime_scheduler_runs_time ON runtime_scheduler_runs(completed_at DESC);
+CREATE TABLE IF NOT EXISTS project_run_options (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+    options_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edit_learning_jobs (
+    job_id TEXT PRIMARY KEY, source_path TEXT NOT NULL, output_path TEXT NOT NULL,
+    status TEXT NOT NULL, result_json TEXT NOT NULL, error TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reference_analysis_jobs (
+    job_id TEXT PRIMARY KEY,
+    video_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    sample_interval_sec REAL NOT NULL,
+    model TEXT NOT NULL,
+    vision_model TEXT NOT NULL,
+    signal_options_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS social_upload_jobs (
+    job_id TEXT PRIMARY KEY,
+    episode_id TEXT NOT NULL REFERENCES episodes(episode_id) ON DELETE CASCADE,
+    platform TEXT NOT NULL CHECK(platform IN ('tiktok','facebook','instagram')),
+    target_id TEXT NOT NULL DEFAULT '',
+    caption TEXT NOT NULL DEFAULT '',
+    publish INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER,
+    remote_id TEXT,
+    remote_status TEXT,
+    error TEXT,
+    output_path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);

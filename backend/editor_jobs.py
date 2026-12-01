@@ -6,8 +6,11 @@ import subprocess
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
+
+from .editor_export import editor_frame_rate
 
 
 def write_job_state(path: str | Path, state: Mapping[str, Any]) -> None:
@@ -29,7 +32,7 @@ def write_job_state(path: str | Path, state: Mapping[str, Any]) -> None:
 
 
 def launch_editor_job(
-    aicut_root: str | Path, media_path: str, workspace: str | Path, *, fps: int = 30,
+    aicut_root: str | Path, media_path: str, workspace: str | Path, *, fps: int | float | str | Fraction = 30,
     python_executable: str = "python3", options_json: str | None = None,
     manifest_path: str | None = None,
 ) -> dict[str, Any]:
@@ -48,7 +51,7 @@ def launch_editor_job(
     log_path = job_root / f"{job_id}.log"
     command = [
         python_executable, str(bridge), "--media", str(source), "--workspace", str(Path(workspace).expanduser()),
-        "--fps", str(int(fps)), "--result-file", str(state_path), "--job-id", job_id,
+        "--fps", str(editor_frame_rate(fps)), "--result-file", str(state_path), "--job-id", job_id,
     ]
     if options_json:
         command.extend(("--options-json", str(Path(options_json).expanduser())))
@@ -61,7 +64,7 @@ def launch_editor_job(
     with log_path.open("ab") as log:
         kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
         if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
         process = subprocess.Popen(command, **kwargs)

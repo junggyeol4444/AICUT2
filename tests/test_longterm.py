@@ -8,6 +8,14 @@ from backend.longterm import LongTermUnderstandingError, run_window_understandin
 
 
 class LongTermUnderstandingTest(unittest.TestCase):
+    def test_success_exit_without_new_output_does_not_reuse_old_memory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/'window.json'
+            output.write_text(json.dumps({'summary':'old','memory':{'old':True}}))
+            with self.assertRaisesRegex(LongTermUnderstandingError,'생성되지'):
+                run_window_understanding(['model'],{'start_sec':0,'end_sec':20},[],{},output,
+                    runner=lambda *args,**kwargs:SimpleNamespace(returncode=0,stdout='',stderr=''))
+
     def test_window_model_receives_memory_and_returns_precision_hints(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "window.json"

@@ -43,6 +43,64 @@ class FakeResponse:
 
 
 class UploadTest(unittest.TestCase):
+    def test_resubmitting_completed_job_keeps_the_completed_result(self):
+        self.db.set_upload_status(self.upload['upload_id'],'COMPLETE',youtube_video_id='finished-video')
+        client=FakeClient();manager=UploadManager(self.db,client)
+        self.assertFalse(manager.submit(self.upload['upload_id']))
+        manager.shutdown()
+        job=self.db.list_uploads()[0]
+        self.assertEqual((job['status'],job['youtube_video_id']),('COMPLETE','finished-video'))
+        self.assertEqual(client.calls,[])
+
+    def test_rerender_invalidates_review_and_old_upload_session(self):
+        self.db.set_upload_progress(self.upload['upload_id'],'https://upload.example/old',100)
+        self.db.set_render_status('episode-operation','RUNNING')
+        episode=self.db.get_episode('episode-operation')
+        self.assertEqual(episode['review_status'],'PENDING')
+        job=self.db.list_uploads(include_resume_state=True)[0]
+        self.assertEqual(job['status'],'FAILED')
+        self.assertIsNone(job['upload_session_url'])
+        self.assertEqual(job['uploaded_bytes'],0)
+        self.db.set_render_status('episode-operation','COMPLETE','/output/new.mp4')
+        self.db.review_episode('episode-operation',True)
+        with self.assertRaises(ValueError):self.db.set_upload_status(self.upload['upload_id'],'UPLOADING')
+        client=FakeClient();manager=UploadManager(self.db,client)
+        manager.submit(self.upload['upload_id']);manager.shutdown()
+        self.assertEqual(client.calls,[])
+        self.assertIn('검수',self.db.list_uploads()[0]['error_message'])
+
+    def test_active_upload_prevents_replacing_its_reviewed_video(self):
+        self.db.set_upload_status(self.upload['upload_id'],'UPLOADING')
+        with self.assertRaisesRegex(ValueError,'업로드 중'):
+            self.db.set_render_status('episode-operation','RUNNING')
+        with self.assertRaisesRegex(ValueError,'업로드 중'):
+            self.db.set_render_status('episode-operation','RENDERING')
+        with self.assertRaisesRegex(ValueError,'업로드 중'):
+            self.db.review_episode('episode-operation',False)
+        episode=self.db.get_episode('episode-operation')
+        manifest=json.loads((Path(__file__).parent/'fixtures'/'analysis-manifest.json').read_text())
+        with self.assertRaisesRegex(ValueError,'업로드 중'):
+            self.db.import_analysis(episode['project_id'],manifest)
+        self.assertEqual(self.db.get_episode('episode-operation'),episode)
+        self.assertEqual(self.db.list_uploads()[0]['status'],'UPLOADING')
+        self.assertEqual((episode['review_status'],episode['render_status']),('APPROVED','COMPLETE'))
+
+    def test_withdrawing_review_stops_queued_upload_before_client_call(self):
+        self.db.review_episode('episode-operation',False)
+        client=FakeClient();manager=UploadManager(self.db,client)
+        manager.submit(self.upload['upload_id']);manager.shutdown()
+        self.assertEqual(client.calls,[])
+
+    def test_direct_render_requires_review_of_the_new_finished_video(self):
+        self.db.set_render_status('episode-operation','RENDERING')
+        self.assertEqual(self.db.get_episode('episode-operation')['review_status'],'PENDING')
+        self.assertEqual(self.db.list_uploads()[0]['status'],'FAILED')
+        with self.assertRaisesRegex(ValueError,'영상 저장이 끝난 뒤'):
+            self.db.review_episode('episode-operation', True)
+        self.db.set_render_status('episode-operation','COMPLETE','/output/new.mp4')
+        self.assertEqual(self.db.get_episode('episode-operation')['review_status'],'PENDING')
+        self.assertEqual(self.db.review_episode('episode-operation',True)['review_status'],'APPROVED')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.temp.name) / "upload.db")
@@ -153,6 +211,8 @@ class UploadTest(unittest.TestCase):
 
         def opener(request):
             calls.append(request)
+            if request.get_header('Content-range') == 'bytes */300000':
+                return FakeResponse(code=308, headers={'Range':'bytes=0-262143'})
             return FakeResponse(json.dumps({"id": "video-resumed"}).encode())
 
         with tempfile.TemporaryDirectory() as directory:
@@ -164,10 +224,48 @@ class UploadTest(unittest.TestCase):
                 resume_session_url="https://upload.example/existing", resume_offset=262_144,
             )
         self.assertEqual(video_id, "video-resumed")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].get_method(), "PUT")
         self.assertEqual(calls[0].full_url, "https://upload.example/existing")
-        self.assertEqual(calls[0].get_header("Content-range"), "bytes 262144-299999/300000")
+        self.assertEqual(calls[0].get_header('Content-range'), 'bytes */300000')
+        self.assertEqual(calls[1].get_header("Content-range"), "bytes 262144-299999/300000")
+
+    def test_server_resume_position_overrides_local_checkpoint_and_completed_upload_is_not_resent(self):
+        for status, headers, expected in [(308, {}, 'bytes 0-262143/300000'),
+                (308, {'Range':'bytes=0-279999'}, 'bytes 280000-299999/300000'), (201, {}, None)]:
+            with self.subTest(status=status, headers=headers), tempfile.TemporaryDirectory() as directory:
+                video=Path(directory)/'video.mp4';video.write_bytes(b'x'*300000)
+                calls=[]
+                def opener(request):
+                    calls.append(request)
+                    if len(calls)==1:
+                        return FakeResponse(b'{"id":"already-uploaded"}',code=status,headers=headers)
+                    return FakeResponse(b'{"id":"resumed"}')
+                client=YouTubeResumableClient('token',chunk_size=262144,opener=opener)
+                result=client.upload(str(video),{'selected_title':'title'},'PRIVATE',
+                    resume_session_url='https://upload.example/session',resume_offset=262144)
+                if expected:
+                    self.assertEqual(calls[1].get_header('Content-range'),expected)
+                    self.assertEqual(result,'resumed')
+                else:
+                    self.assertEqual(len(calls),1)
+                    self.assertEqual(result,'already-uploaded')
+
+    def test_missing_or_invalid_received_range_does_not_skip_data_or_loop(self):
+        for headers, error in [({},TransientUploadError),({'Range':'bytes=0-999999'},UploadError),
+                               ({'Range':'invalid'},UploadError)]:
+            with self.subTest(headers=headers), tempfile.TemporaryDirectory() as directory:
+                video=Path(directory)/'video.mp4';video.write_bytes(b'x'*300000)
+                calls=[]; checkpoints=[]
+                def opener(request):
+                    calls.append(request)
+                    if request.get_method()=='POST':return FakeResponse(headers={'Location':'https://upload.example/session'})
+                    return FakeResponse(code=308,headers=headers)
+                client=YouTubeResumableClient('token',chunk_size=262144,opener=opener)
+                with self.assertRaises(error):
+                    client.upload(str(video),{'selected_title':'title'},'PRIVATE',checkpoint=lambda url,offset:checkpoints.append(offset))
+                self.assertEqual(len(calls),2)
+                self.assertTrue(all(offset==0 for offset in checkpoints))
 
     def test_manager_cancel_returns_job_to_retry_queue(self):
         class CancellableClient:

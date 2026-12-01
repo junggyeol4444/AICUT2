@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 
 from .performance import PerformanceError, validate_metrics
 from .database import Database
+from .visual_effects import output_span
 
 
 class YouTubeAnalyticsClient:
@@ -76,8 +77,9 @@ class AnalyticsCollectionManager:
             self.database.set_analytics_collection_status(job["collection_id"], "RUNNING")
             try:
                 episode = self.database.get_episode(job["episode_id"])
-                duration = episode.get("planned_duration_sec") or sum(
-                    cut["source_end_sec"] - cut["source_start_sec"]
+                clock = self.database.uploaded_edit_clock(job["episode_id"],job["youtube_video_id"])
+                duration = clock['duration_sec'] if clock else episode.get("planned_duration_sec") or sum(
+                    output_span(cut)
                     for cut in self.database.get_timeline(job["episode_id"]) if cut["pacing_mode"] != "CUT"
                 )
                 start = datetime.fromisoformat(job["created_at"]).date()
@@ -85,7 +87,9 @@ class AnalyticsCollectionManager:
                     job["youtube_video_id"], start, moment.astimezone(timezone.utc).date(), duration,
                 )
                 metrics["snapshot_label"] = job["snapshot_label"]
-                version = self.database.latest_planning_version_for_episode(job["episode_id"])
+                if clock:
+                    metrics['time_basis'] = 'uploaded_edit_clock'
+                version = clock.get('planning_version') if clock else self.database.latest_planning_version_for_episode(job["episode_id"])
                 if version:
                     metrics["planning_version_id"] = version["planning_version_id"]
                     metrics["planning_version_number"] = version["version_number"]

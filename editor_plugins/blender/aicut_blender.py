@@ -1,7 +1,9 @@
 """Blender Video Sequence Editor add-on entry point."""
 
 import os
+import struct
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 import bpy
@@ -9,7 +11,16 @@ import bpy
 if os.environ.get("AICUT_ROOT"):
     sys.path.insert(0, os.environ["AICUT_ROOT"])
 
+from backend.editor_export import editor_frame_rate
 from backend.editor_jobs import launch_editor_job
+
+
+def scene_frame_rate(render):
+    base = render.fps_base
+    # Blender stores the 1.001 NTSC divisor in a single-precision RNA property.
+    if base in (1.001, struct.unpack("f", struct.pack("f", 1.001))[0]):
+        return editor_frame_rate(Fraction(render.fps * 1000, 1001))
+    return editor_frame_rate(Fraction(render.fps) / Fraction(str(base)))
 
 
 class AICUT_OT_analyze_selected(bpy.types.Operator):
@@ -26,9 +37,14 @@ class AICUT_OT_analyze_selected(bpy.types.Operator):
             self.report({"ERROR"}, "AICUT_ROOT environment variable is required")
             return {"CANCELLED"}
         workspace = Path(os.environ.get("AICUT_EDITOR_WORKSPACE", Path.home() / ".aicut-editor"))
+        try:
+            fps = scene_frame_rate(context.scene.render)
+        except (ValueError, ZeroDivisionError) as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
         result = launch_editor_job(
             root, bpy.path.abspath(strips[0].filepath), workspace,
-            fps=round(context.scene.render.fps / context.scene.render.fps_base),
+            fps=fps,
             python_executable=os.environ.get("AICUT_PYTHON", "python3"),
             options_json=os.environ.get("AICUT_EDITOR_OPTIONS"),
             manifest_path=os.environ.get("AICUT_EDITOR_MANIFEST"),

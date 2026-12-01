@@ -52,6 +52,23 @@ def overlap_seconds(left: Segment, right: Segment) -> float:
     return max(0.0, min(left.end_sec, right.end_sec) - max(left.start_sec, right.start_sec))
 
 
+def _repeated_sources(segments: list[Segment]) -> list[dict]:
+    by_source = sorted(enumerate(segments, 1), key=lambda entry: entry[1].start_sec)
+    repeated = []
+    for index, (order, segment) in enumerate(by_source):
+        for next_index in range(index + 1, len(by_source)):
+            other_order, other = by_source[next_index]
+            if other.start_sec >= segment.end_sec:
+                break
+            overlap = overlap_seconds(segment, other)
+            if overlap > 0:
+                repeated.append({"output_order": max(order, other_order),
+                                 "previous_order": min(order, other_order), "overlap_sec": overlap})
+    # The learning records follow the edited playback even when clips move backwards in the source.
+    repeated.sort(key=lambda item: (item["output_order"], item["previous_order"]))
+    return repeated
+
+
 def analyze_source_output(source_duration_sec: float, output_cuts: list[dict]) -> dict:
     duration = float(source_duration_sec)
     if duration <= 0:
@@ -91,12 +108,8 @@ def analyze_source_output(source_duration_sec: float, output_cuts: list[dict]) -
     for index in range(1, len(segments)):
         if segments[index].start_sec < segments[index - 1].start_sec:
             reordered.append({"output_order": index + 1, "from_source_sec": segments[index].start_sec})
-    repeated = []
-    for index, segment in enumerate(segments):
-        for other_index in range(index):
-            overlap = overlap_seconds(segment, segments[other_index])
-            if overlap > 0:
-                repeated.append({"output_order": index + 1, "previous_order": other_index + 1, "overlap_sec": overlap})
+    repeated = _repeated_sources(segments)
+    repeated_orders = {item["output_order"] for item in repeated}
     emphasized = []
     for index, cut in enumerate(active_cuts, 1):
         effect = cut.get("visual_effect") or {}
@@ -104,6 +117,7 @@ def analyze_source_output(source_duration_sec: float, output_cuts: list[dict]) -
             effect = {"type": effect}
         if effect and effect.get("type", "none") != "none":
             emphasized.append({"output_order": index, "effect": effect})
+    emphasized_orders = {item["output_order"] for item in emphasized}
     cut_decisions = []
     for index, (cut, segment) in enumerate(zip(active_cuts, segments), 1):
         cut_decisions.append({
@@ -115,8 +129,8 @@ def analyze_source_output(source_duration_sec: float, output_cuts: list[dict]) -
             "pacing_mode": str(cut.get("pacing_mode", "KEEP")),
             "speaker_tag": str(cut.get("speaker_tag", "UNKNOWN")),
             "is_reordered": index > 1 and segment.start_sec < segments[index - 2].start_sec,
-            "is_repeated": any(item["output_order"] == index for item in repeated),
-            "is_emphasized": any(item["output_order"] == index for item in emphasized),
+            "is_repeated": index in repeated_orders,
+            "is_emphasized": index in emphasized_orders,
         })
     scene_roles = Counter(item["scene_role"] for item in cut_decisions)
     pacing_modes = Counter(item["pacing_mode"] for item in cut_decisions)

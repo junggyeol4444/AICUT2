@@ -23,10 +23,16 @@ class ProcessSupervisor:
             capture = kwargs.pop("capture_output", False)
             text = kwargs.pop("text", False)
             popen_options = dict(kwargs)
+            # The desktop sidecar keeps stdin open for shutdown messages. Media
+            # workers must not inherit that pipe and block waiting for input.
+            popen_options.setdefault('stdin', subprocess.DEVNULL)
+            if text:
+                popen_options.setdefault('encoding', 'utf-8')
+                popen_options.setdefault('errors', 'replace')
             if os.name == "posix":
                 popen_options.setdefault("start_new_session", True)
             elif os.name == "nt":
-                popen_options.setdefault("creationflags", subprocess.CREATE_NEW_PROCESS_GROUP)
+                popen_options.setdefault("creationflags", subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE if capture else None,
@@ -41,7 +47,7 @@ class ProcessSupervisor:
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self._signal(process, signal.SIGKILL)
+                self._signal(process, getattr(signal, 'SIGKILL', 9))
                 stdout, stderr = process.communicate()
                 raise
             finally:
@@ -64,7 +70,7 @@ class ProcessSupervisor:
                 try:
                     process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    self._signal(process, signal.SIGKILL)
+                    self._signal(process, getattr(signal, 'SIGKILL', 9))
         return len(processes)
 
     def pids(self, project_id: str) -> list[int]:
@@ -80,6 +86,14 @@ class ProcessSupervisor:
                 os.killpg(process.pid, sig)
                 return
             except ProcessLookupError:
+                return
+        elif os.name == 'nt':
+            # Media workers own decoder/encoder/GPU children. Killing only the
+            # Python parent leaves them running and holding output files open.
+            result = subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+            if result.returncode == 0 or process.poll() is not None:
                 return
         if sig == signal.SIGTERM:
             process.terminate()

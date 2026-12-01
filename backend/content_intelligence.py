@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import uuid
+import unicodedata
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 
 class ReferenceError(ValueError):
@@ -11,8 +13,34 @@ class ReferenceError(ValueError):
 PRIVATE_ANALYTICS = frozenset({
     "click_through_rate", "ctr", "audience_retention", "retention_curve",
     "average_view_duration", "average_view_percentage", "rewatch_segments", "drop_off_segments",
+    "audience_watch_ratio", "relative_retention_performance", "estimated_minutes_watched",
 })
-MEDIA_FIELDS = frozenset({"media_path", "source_media_path", "download_path", "local_video_path"})
+MEDIA_FIELDS = frozenset({"media_path", "source_media_path", "download_path", "local_video_path",
+                          "original_video_bytes", "source_media_bytes", "original_video_base64",
+                          "source_media_base64", "video_blob"})
+
+
+def _canonical_key(value: Any) -> str:
+    # APIs use both camelCase and snake_case; the separator must not decide
+    # whether private channel metrics or original-media fields may be saved.
+    return ''.join(character for character in unicodedata.normalize('NFKC', str(value)).casefold()
+                   if character.isalnum())
+
+
+def _reference_video_id(value: Any) -> str:
+    if not isinstance(value,str) or not value.strip():
+        raise ReferenceError('YouTube 영상 ID 또는 개별 영상 링크가 필요합니다.')
+    value=value.strip()
+    if '://' not in value:
+        # Preserve existing imported IDs; valid YouTube URLs are canonicalized
+        # below, without changing already stored legacy identifiers.
+        return value
+    from .learning_media import learning_input
+    try:
+        canonical=learning_input(value)
+    except ValueError as error:
+        raise ReferenceError('개별 YouTube 영상 링크를 확인하세요.') from error
+    return parse_qs(urlparse(canonical).query)['v'][0]
 
 
 def _nested_keys(value: Any) -> set[str]:
@@ -27,15 +55,18 @@ def validate_reference(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate one public YouTube reference analysis without retaining source media."""
     if not isinstance(payload, dict):
         raise ReferenceError("YouTube 레퍼런스는 객체여야 합니다.")
-    forbidden = (PRIVATE_ANALYTICS | MEDIA_FIELDS).intersection(_nested_keys(payload))
+    forbidden_keys={_canonical_key(key) for key in PRIVATE_ANALYTICS | MEDIA_FIELDS}
+    forbidden={key for key in _nested_keys(payload) if _canonical_key(key) in forbidden_keys}
     metrics = payload.get("public_metrics") or {}
     if not isinstance(metrics, dict):
         raise ReferenceError("public_metrics는 객체여야 합니다.")
     if forbidden:
         raise ReferenceError(f"공개 레퍼런스에 저장할 수 없는 필드입니다: {', '.join(sorted(forbidden))}")
-    video_id = str(payload.get("video_id", "")).strip()
-    if not video_id:
-        raise ReferenceError("video_id가 필요합니다.")
+    supplied_id=payload.get('video_id')
+    supplied_url=payload.get('url')
+    video_id=_reference_video_id(supplied_id if supplied_id not in (None,'') else supplied_url)
+    if supplied_id not in (None,'') and supplied_url not in (None,'') and _reference_video_id(supplied_url)!=video_id:
+        raise ReferenceError('영상 ID와 링크가 서로 다른 영상을 가리킵니다.')
     normalized_metrics = {}
     for key in ("views", "likes", "comments"):
         if key in metrics:

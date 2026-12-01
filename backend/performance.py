@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, asdict
+import math
 
 
 class PerformanceError(ValueError):
@@ -30,7 +31,7 @@ def validate_metrics(value: dict) -> dict:
     previous = -1.0
     for raw in metrics.get("retention", []):
         point = RetentionPoint(float(raw["second"]), float(raw["ratio"]))
-        if point.second < previous or point.second < 0:
+        if not math.isfinite(point.second) or point.second < previous or point.second < 0:
             raise PerformanceError("유지율 시점은 음수가 아닌 시간순이어야 합니다.")
         if not 0 <= point.ratio <= 1:
             raise PerformanceError("유지율은 0과 1 사이여야 합니다.")
@@ -68,7 +69,7 @@ def performance_insights(metrics: dict, profile: dict) -> list[dict]:
     return insights
 
 
-def attribute_retention_to_cuts(metrics: dict, cuts: list[dict], profile: dict) -> dict:
+def attribute_retention_to_cuts(metrics: dict, cuts: list[dict], profile: dict, *, rendered_ranges=None) -> dict:
     """Map measured retention changes to the non-linear output timeline without claiming causality."""
     value = validate_metrics(metrics)
     required = {"min_views", "min_retention_points", "meaningful_change_ratio"}
@@ -77,7 +78,7 @@ def attribute_retention_to_cuts(metrics: dict, cuts: list[dict], profile: dict) 
     minimum_views = int(profile["min_views"])
     minimum_points = int(profile["min_retention_points"])
     change_threshold = float(profile["meaningful_change_ratio"])
-    if minimum_views < 1 or minimum_points < 2 or change_threshold < 0:
+    if minimum_views < 1 or minimum_points < 2 or not math.isfinite(change_threshold) or change_threshold < 0:
         raise PerformanceError("컷 성과 귀속 프로파일 값이 올바르지 않습니다.")
     points = [RetentionPoint(**point) for point in value["retention"]]
     reasons = []
@@ -101,13 +102,15 @@ def attribute_retention_to_cuts(metrics: dict, cuts: list[dict], profile: dict) 
         })
         output_cursor += duration
     observations = []
+    if rendered_ranges is not None:
+        ranges = rendered_ranges
     for previous, current in zip(points, points[1:]):
         change = current.ratio - previous.ratio
-        if abs(change) < change_threshold:
+        if current.second <= previous.second or change == 0 or abs(change) < change_threshold:
             continue
         cut = next((item for item in ranges
                     if item["output_start_sec"] <= current.second < item["output_end_sec"]), None)
-        if cut:
+        if cut and (rendered_ranges is None or previous.second >= cut['output_start_sec']):
             observations.append({
                 **cut, "at_output_sec": current.second, "retention_change": change,
                 "direction": "GAIN" if change > 0 else "DROP",

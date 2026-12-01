@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<BlackmagicDesign><Plugin>
+<Id>com.aicut.resolve.workflow</Id><Name>AICUT</Name><Version>0.1.0</Version>
+<Description>AICUT 영상 분석과 편집 결과 검수</Description><FilePath>main.cjs</FilePath>
+</Plugin></BlackmagicDesign>

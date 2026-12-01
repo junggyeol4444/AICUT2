@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Callable
+from .worker_paths import current_worker_command
 
 
 class ProducerError(ValueError):
@@ -76,11 +78,25 @@ def run_producer(
     output = Path(output_directory).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     input_path, result_path = output / "producer-input.json", output / "producer-output.json"
+    if any(str(arg).replace('\\', '/').endswith('backend/local_ai.py') for arg in executable):
+        from .editing_styles import execution_style
+        analysis_input = {**analysis_input, 'editing_style': execution_style(analysis_input.get('editing_style'))}
     input_path.write_text(json.dumps(analysis_input, ensure_ascii=False, indent=2), encoding="utf-8")
-    command = [*executable, "--input", str(input_path), "--output", str(result_path)]
-    result = runner(command, capture_output=True, text=True, check=False)
+    # Proposal/edit checkpoints are separate files and remain available for resume.
+    result_path.unlink(missing_ok=True)
+    result_path.with_suffix('.progress.json').unlink(missing_ok=True)
+    command = [*current_worker_command(executable), "--input", str(input_path), "--output", str(result_path)]
+    result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if result.returncode:
-        raise ProducerError(result.stderr[-4000:] or "AI producer 실행에 실패했습니다.")
+        stderr = result.stderr or ''
+        # These worker errors already contain a user-facing explanation. Preserve
+        # other tracebacks for diagnosis rather than hiding unexpected failures.
+        last_line = stderr.strip().splitlines()[-1] if stderr.strip() else ''
+        for name in ('ModelEvidenceUncertain', 'ModelInputTooLarge'):
+            prefix = name + ': '
+            if last_line.startswith(prefix):
+                raise ProducerError(last_line[len(prefix):])
+        raise ProducerError(stderr[-4000:] or "AI producer 실행에 실패했습니다.")
     if not result_path.is_file():
         raise ProducerError(f"AI producer 결과 파일이 생성되지 않았습니다: {result_path}")
     try:
@@ -100,5 +116,5 @@ def _identifier(value: dict, key: str, label: str) -> str:
 
 def _source_range(value: dict, duration: float, start_key: str, end_key: str) -> None:
     start, end = float(value[start_key]), float(value[end_key])
-    if start < 0 or end <= start or (duration > 0 and end > duration):
+    if not all(map(math.isfinite, (start, end))) or start < 0 or end <= start or (duration > 0 and end > duration):
         raise ProducerError("AI 결과가 원본 방송 시간 범위를 벗어났습니다.")

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import shutil
+from .environment import find_tool
 import subprocess
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Callable
+from .visual_effects import output_span
 
 
 class PackageError(ValueError):
@@ -28,7 +30,7 @@ def run_packaging_model(
     input_path, result_path = output / "packaging-input.json", output / "packaging-output.json"
     input_path.write_text(json.dumps(analysis_input, ensure_ascii=False, indent=2), encoding="utf-8")
     command = [*executable, "--input", str(input_path), "--output", str(result_path)]
-    result = runner(command, capture_output=True, text=True, check=False)
+    result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
     if result.returncode:
         raise PackageError(result.stderr[-4000:] or "패키징 AI 실행에 실패했습니다.")
     if not result_path.is_file():
@@ -53,7 +55,7 @@ def run_packaging_model(
         if any(value < 0 for value in timestamps):
             raise PackageError("썸네일 시각은 음수일 수 없습니다.")
         timeline_duration = sum(
-            float(cut["source_end_sec"]) - float(cut["source_start_sec"])
+            output_span(cut)
             for cut in known[episode_id].get("timeline", []) if cut.get("pacing_mode") != "CUT"
         )
         if any(value > timeline_duration for value in timestamps):
@@ -144,14 +146,14 @@ def extract_thumbnails(
     video_path: str, timestamps: list[float], output_directory: str | Path,
     runner=subprocess.run,
 ) -> list[str]:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise PackageError("ffmpeg가 설치되어 있지 않습니다.")
     output = Path(output_directory).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     commands = build_thumbnail_commands(ffmpeg, video_path, timestamps, output)
     for command in commands:
-        result = runner(command, capture_output=True, text=True, check=False)
+        result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
         if result.returncode:
             raise PackageError(result.stderr[-4000:] or "썸네일 추출에 실패했습니다.")
     return [command[-1] for command in commands]

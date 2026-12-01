@@ -21,7 +21,9 @@ class TokenStoreTest(unittest.TestCase):
         self.assertNotIn("access-secret", raw)
         self.assertNotIn("refresh-secret", raw)
         self.assertEqual(loaded, tokens)
-        self.assertEqual(mode, 0o600)
+        # POSIX mode bits do not describe Windows ACLs.
+        if os.name == 'posix':
+            self.assertEqual(mode, 0o600)
 
     def test_wrong_key_and_tampering_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
