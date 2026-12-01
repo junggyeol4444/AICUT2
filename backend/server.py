@@ -757,7 +757,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if not video or not Path(video).is_file():
                     raise ValueError('저장된 영상 파일이 없습니다. 먼저 영상을 저장하세요.')
                 folder = Path(self.runtime.readiness_storage) / episode_id / 'thumbnail-drafts'
-                result = make_drafts(video, probe_media(video).duration_sec, payload, folder)
+                info = probe_media(video)
+                result = make_drafts(video, info.duration_sec, payload, folder, size=(info.width, info.height))
                 for draft in result['drafts']:
                     draft['data_url'] = draft_preview(draft['path'], folder)
                 self.json({'episode_id': episode_id, **result})

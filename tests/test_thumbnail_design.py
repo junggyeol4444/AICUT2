@@ -17,8 +17,10 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from backend.thumbnail_design import (HEIGHT, WIDTH, ThumbnailDesignError, choose_frames, draft_preview,
-                                      frame_score, make_drafts, thumbnail_ass, validate_design)
+from unittest.mock import patch
+
+from backend.thumbnail_design import (HEIGHT, WIDTH, ThumbnailDesignError, choose_frames, covers, draft_preview,
+                                      frame_score, make_drafts, moving_point, thumbnail_ass, validate_design)
 
 FONT = 'Noto Sans CJK KR'
 
@@ -105,6 +107,51 @@ class RealDraftTests(unittest.TestCase):
             self.assertTrue(draft_preview(again['drafts'][0]['path'], root / 'drafts').startswith('data:image/jpeg;base64,'))
             with self.assertRaises(ThumbnailDesignError):
                 draft_preview(str(video), root / 'drafts')
+
+
+class SubjectAvoidingLayoutTests(unittest.TestCase):
+    def test_panels_and_the_points_they_cover(self):
+        design = validate_design({'text': '역대급\n반전 엔딩'})
+        self.assertTrue(covers(design, 'left_panel', {'x': 0.2, 'y': 0.5}))
+        self.assertFalse(covers(design, 'right_panel', {'x': 0.2, 'y': 0.5}))
+        self.assertTrue(covers(design, 'bottom_band', {'x': 0.5, 'y': 0.9}))
+        self.assertFalse(covers(design, 'top_title', {'x': 0.5, 'y': 0.9}))
+        self.assertTrue(covers(design, 'top_title', {'x': 0.5, 'y': 0.1}))
+
+    def test_portrait_points_outside_the_landscape_crop_are_ignored(self):
+        from backend import motion_focus
+        with patch.object(motion_focus, 'read_gray_frames', return_value=[b'']), \
+                patch.object(motion_focus, 'movement', return_value=([], 0)), \
+                patch.object(motion_focus, 'choose_motion_focus',
+                             return_value=({'x': 0.5, 'y': 0.1, 'basis': 'motion_activity'}, 3.0)):
+            # A 1080x1920 frame keeps only its middle 16:9 band; y=0.1 lies above it.
+            self.assertIsNone(moving_point('ffmpeg', 'v.mp4', 5, 10, (1080, 1920)))
+            self.assertEqual(moving_point('ffmpeg', 'v.mp4', 5, 10, (1920, 1080)), {'x': 0.5, 'y': 0.1})
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and subprocess.run(['fc-list', FONT], capture_output=True, text=True).stdout,
+                     'FFmpeg or the Korean test font is missing')
+class RealSubjectAvoidingTests(unittest.TestCase):
+    def test_text_moves_away_from_a_moving_object_in_the_lower_left(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / 'object.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x305070:s=640x360:r=25:d=8',
+                            '-f', 'lavfi', '-i', 'testsrc2=s=120x90:r=25:d=8', '-filter_complex',
+                            "[0][1]overlay=x='30+mod(t*40,120)':y=250", '-c:v', 'libx264', '-preset', 'ultrafast',
+                            '-pix_fmt', 'yuv420p', str(video)], check=True)
+            result = make_drafts(video, 8.0, {'text': '역대급\n반전', 'font_name': FONT, 'count': 2,
+                                              'layouts': ['bottom_band', 'left_panel']},
+                                 root / 'drafts', ffmpeg='ffmpeg', size=(640, 360))
+            drafts = result['drafts']
+            self.assertEqual([d['layout'] for d in drafts], ['top_title', 'right_panel'])
+            self.assertEqual([d.get('layout_adjusted_from') for d in drafts], ['bottom_band', 'left_panel'])
+            self.assertTrue(all(d['moving_point']['x'] < 0.5 and d['moving_point']['y'] > 0.6 for d in drafts), drafts)
+            pixels = rgb(drafts[1]['path'])
+            white = pixels.min(axis=2) > 235
+            # The text of the mirrored panel is on the right half.
+            self.assertGreater(white[:, WIDTH // 2:].sum(), 2000)
+            self.assertLess(white[:, :WIDTH // 2].sum(), 200)
 
 
 class ThumbnailApiTests(unittest.TestCase):

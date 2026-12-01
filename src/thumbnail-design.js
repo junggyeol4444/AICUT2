@@ -1,16 +1,16 @@
 // Thumbnail drafts for a saved video: the user's text on picture-quality frame candidates.
-export const THUMBNAIL_LAYOUTS = [['bottom_band','아래 띠'],['left_panel','왼쪽 글자판'],['top_title','위 큰 글자']];
+export const THUMBNAIL_LAYOUTS = [['bottom_band','아래 띠',true],['left_panel','왼쪽 글자판',true],['right_panel','오른쪽 글자판',false],['top_title','위 큰 글자',true]];
 const COLOR = /^#[0-9a-f]{6}$/i;
 
 export function thumbnailDesignHtml() {
   return `<details class="thumbnail-design" data-thumbnail-design><summary>썸네일 만들기</summary>
-    <p>위에서 고른 저장된 영상에서 선명하고 대비가 뚜렷한 장면을 골라 입력한 문구를 얹습니다. 장면 내용은 판단하지 않으니 시안을 보고 고르세요.</p>
+    <p>위에서 고른 저장된 영상에서 선명하고 대비가 뚜렷한 장면을 골라 입력한 문구를 얹습니다. 장면 앞뒤 1초에 움직임이 한쪽에 몰려 있으면 글자판이 그곳을 가리지 않게 반대쪽 배치(아래↔위, 왼쪽↔오른쪽)로 바꿉니다. 장면 내용은 판단하지 않으니 시안을 보고 고르세요.</p>
     <label>썸네일 문구 (3줄 이하, 한 줄 24자 이하)<textarea name="thumb_text" rows="3" maxlength="80"></textarea></label>
     <label>강조할 말 (선택, 문구 안에 그대로 있는 말)<input name="thumb_highlight" maxlength="24"></label>
     <label>글꼴 이름<input name="thumb_font" value="Malgun Gothic" maxlength="100"></label>
     <label>글자색<input name="thumb_text_color" type="color" value="#ffffff"></label>
     <label>강조색<input name="thumb_highlight_color" type="color" value="#ffe400"></label>
-    <fieldset><legend>배치</legend>${THUMBNAIL_LAYOUTS.map(([value,name])=>`<label><input type="checkbox" name="thumb_layout" value="${value}" checked>${name}</label>`).join('')}</fieldset>
+    <fieldset><legend>배치</legend>${THUMBNAIL_LAYOUTS.map(([value,name,checked])=>`<label><input type="checkbox" name="thumb_layout" value="${value}" ${checked?'checked':''}>${name}</label>`).join('')}</fieldset>
     <label>시안 수 (1~6)<input name="thumb_count" type="number" min="1" max="6" step="1" value="3"></label>
     <button type="button" data-thumbnail-action="make">시안 만들기</button>
     <button type="button" data-thumbnail-action="again" hidden>다른 장면으로 다시 만들기</button>
@@ -40,7 +40,7 @@ export function thumbnailDraftsHtml(drafts, escape) {
   return `<div class="thumbnail-drafts">${drafts.map((draft, index) => `<label class="thumbnail-draft">
     <input type="radio" name="thumb_choice" value="${index}" ${index === 0 ? 'checked' : ''}>
     <img src="${escape(draft.data_url)}" alt="썸네일 시안 ${index + 1}" width="320" height="180">
-    <span>${index + 1}. ${escape(draft.layout_name)} · 영상 ${escape(Number(draft.time_sec).toFixed(1))}초 장면</span></label>`).join('')}</div>`;
+    <span>${index + 1}. ${escape(draft.layout_name)} · 영상 ${escape(Number(draft.time_sec).toFixed(1))}초 장면${draft.layout_adjusted_from ? ' · 움직이는 곳을 피해 배치를 바꿈' : ''}</span></label>`).join('')}</div>`;
 }
 
 export function thumbnailUploadButton(job) {

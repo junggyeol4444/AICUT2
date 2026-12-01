@@ -19,8 +19,13 @@ from typing import Callable
 from .environment import find_tool
 
 WIDTH, HEIGHT = 1280, 720
-LAYOUTS = ('bottom_band', 'left_panel', 'top_title')
-LAYOUT_NAMES = {'bottom_band': '아래 띠', 'left_panel': '왼쪽 글자판', 'top_title': '위 큰 글자'}
+LAYOUTS = ('bottom_band', 'left_panel', 'right_panel', 'top_title')
+DEFAULT_LAYOUTS = ('bottom_band', 'left_panel', 'top_title')
+LAYOUT_NAMES = {'bottom_band': '아래 띠', 'left_panel': '왼쪽 글자판', 'right_panel': '오른쪽 글자판',
+                'top_title': '위 큰 글자'}
+# When the text panel would cover where the picture moves, the mirrored layout is used instead.
+OPPOSITE = {'bottom_band': 'top_title', 'top_title': 'bottom_band', 'left_panel': 'right_panel',
+            'right_panel': 'left_panel'}
 SAMPLE_W, SAMPLE_H = 64, 36
 COLOR = re.compile(r'#[0-9A-Fa-f]{6}')
 MAX_LINES, MAX_LINE_CHARS = 3, 24
@@ -51,7 +56,7 @@ def validate_design(request):
         if not COLOR.fullmatch(value):
             raise ThumbnailDesignError('글자색과 강조색은 #RRGGBB 형식으로 입력하세요.')
         colors[key] = value.upper()
-    layouts = request.get('layouts') or list(LAYOUTS)
+    layouts = request.get('layouts') or list(DEFAULT_LAYOUTS)
     if not isinstance(layouts, list) or not layouts or any(item not in LAYOUTS for item in layouts):
         raise ThumbnailDesignError('배치를 하나 이상 선택하세요.')
     count = request.get('count', 3)
@@ -134,6 +139,8 @@ def layout_box(layout):
     """(alignment, margin_l, margin_r, margin_v, usable_width, max_size)."""
     if layout == 'left_panel':
         return 4, 56, WIDTH - 56 - 560, 0, 560, 120
+    if layout == 'right_panel':
+        return 6, WIDTH - 56 - 560, 56, 0, 560, 120
     if layout == 'top_title':
         return 8, 60, 60, 36, WIDTH - 120, 132
     return 2, 60, 60, 40, WIDTH - 120, 128
@@ -145,12 +152,29 @@ def text_size(design, layout):
     return int(max(48, min(max_size, usable / widest * .92, (HEIGHT * .5) / len(design['lines']))))
 
 
+def panel_band(design, layout):
+    """Height of a top/bottom text band: it follows the text block (line height ≈ 1.45 × size)."""
+    margin = layout_box(layout)[3]
+    return min(int(HEIGHT * .6), int(margin + len(design['lines']) * text_size(design, layout) * 1.45 + 24))
+
+
+def covers(design, layout, point):
+    """Whether a layout's text panel lies over a point (0-1 of the thumbnail)."""
+    if layout == 'left_panel':
+        return point['x'] < 0.5
+    if layout == 'right_panel':
+        return point['x'] >= 0.5
+    band = panel_band(design, layout) / HEIGHT
+    return point['y'] <= band if layout == 'top_title' else point['y'] >= 1 - band
+
+
 def panel_filter(design, layout):
-    """Darkened panel behind the text; band height follows the text block (line height ≈ 1.45 × size)."""
+    """Darkened panel behind the text."""
     if layout == 'left_panel':
         return f'drawbox=x=0:y=0:w={WIDTH // 2}:h={HEIGHT}:color=black@0.55:t=fill'
-    margin = layout_box(layout)[3]
-    band = min(int(HEIGHT * .6), int(margin + len(design['lines']) * text_size(design, layout) * 1.45 + 24))
+    if layout == 'right_panel':
+        return f'drawbox=x={WIDTH // 2}:y=0:w={WIDTH - WIDTH // 2}:h={HEIGHT}:color=black@0.55:t=fill'
+    band = panel_band(design, layout)
     if layout == 'top_title':
         return f'drawbox=x=0:y=0:w={WIDTH}:h={band}:color=black@0.4:t=fill'
     return f'drawbox=x=0:y={HEIGHT - band}:w={WIDTH}:h={band}:color=black@0.55:t=fill'
@@ -194,8 +218,27 @@ def compose_command(ffmpeg, video, seconds, ass_path, design, layout, output, fo
             '-vf', graph, '-q:v', '2', str(output)]
 
 
+def moving_point(ffmpeg, video, seconds, duration, size=None, runner: Callable = subprocess.run):
+    """Where the picture moves around a frame time (±1 s), in thumbnail coordinates, or None."""
+    from .motion_focus import MotionFocusError, choose_motion_focus, movement, read_gray_frames
+    try:
+        frames = read_gray_frames(ffmpeg, video, max(0.0, seconds - 1), min(float(duration), seconds + 1),
+                                  runner=runner)
+    except MotionFocusError:
+        return None
+    point, _ = choose_motion_focus(*movement(frames))
+    if not point:
+        return None
+    width, height = size if size and all(size) else (WIDTH, HEIGHT)
+    # The frame is scaled to cover 1280x720 and cropped in the middle.
+    scale = max(WIDTH / width, HEIGHT / height)
+    x = (point['x'] * width * scale - (width * scale - WIDTH) / 2) / WIDTH
+    y = (point['y'] * height * scale - (height * scale - HEIGHT) / 2) / HEIGHT
+    return {'x': round(x, 4), 'y': round(y, 4)} if 0 <= x <= 1 and 0 <= y <= 1 else None
+
+
 def make_drafts(video, duration, request, output_directory, *, runner: Callable = subprocess.run,
-                ffmpeg=None, fonts_dir=None):
+                ffmpeg=None, fonts_dir=None, size=None):
     design = validate_design(request)
     ffmpeg = ffmpeg or find_tool('ffmpeg')
     if not ffmpeg:
@@ -215,9 +258,15 @@ def make_drafts(video, duration, request, output_directory, *, runner: Callable 
     output.mkdir(parents=True, exist_ok=True)
     stamp = len(list(output.glob('draft-*.jpg')))
     drafts = []
+    points = {}
     for index in range(design['count']):
         seconds = frames[index % len(frames)]
         layout = design['layouts'][index % len(design['layouts'])]
+        if seconds not in points:
+            points[seconds] = moving_point(ffmpeg, video, seconds, duration, size, runner)
+        point, adjusted_from = points[seconds], None
+        if point and covers(design, layout, point) and not covers(design, OPPOSITE[layout], point):
+            adjusted_from, layout = layout, OPPOSITE[layout]
         number = stamp + index + 1
         ass_path, image = output / f'draft-{number:03d}.ass', output / f'draft-{number:03d}.jpg'
         ass_path.write_text(thumbnail_ass(design, layout), encoding='utf-8-sig')
@@ -226,7 +275,9 @@ def make_drafts(video, duration, request, output_directory, *, runner: Callable 
         if result.returncode or not image.is_file():
             raise ThumbnailDesignError((result.stderr or '')[-2000:] or '썸네일 시안을 만들지 못했습니다.')
         drafts.append({'path': str(image), 'time_sec': seconds, 'layout': layout,
-                       'layout_name': LAYOUT_NAMES[layout], 'picture_score': scores[seconds]})
+                       'layout_name': LAYOUT_NAMES[layout], 'picture_score': scores[seconds],
+                       **({'moving_point': point} if point else {}),
+                       **({'layout_adjusted_from': adjusted_from} if adjusted_from else {})})
     return {'drafts': drafts, 'design': {key: design[key] for key in
             ('lines', 'highlight', 'font_name', 'text_color', 'highlight_color')},
             'basis': 'picture_quality_preset'}
