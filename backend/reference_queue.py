@@ -32,6 +32,8 @@ class ReferenceQueue:
         self.wake = threading.Event()
         self.thread_lock = threading.Lock()
         self.thread = None
+        # True while this instance is analysing queued references (keeps the PC awake).
+        self.working = False
 
     def _signal_options(self, options):
         try:
@@ -146,6 +148,7 @@ class ReferenceQueue:
         lease = self.locks.try_acquire('reference-consumer')
         if lease is None:
             return
+        self.working = True
         try:
             with self.database.connect() as db:
                 db.execute("UPDATE reference_analysis_jobs SET status='QUEUED',updated_at=? WHERE status='RUNNING'", (now(),))
@@ -173,6 +176,7 @@ class ReferenceQueue:
                     db.execute("""UPDATE reference_analysis_jobs SET status=?,result_json=?,error=?,updated_at=?
                                   WHERE job_id=? AND status='RUNNING'""", (status, result, error, now(), row['job_id']))
         finally:
+            self.working = False
             lease.close()
 
     def _analyze(self, job):

@@ -305,6 +305,14 @@ class EditLearningManager:
         # can survive their parent. Do not mark them interrupted or remove media
         # when their ownership and process state cannot be established.
 
+    def active(self):
+        """Whether a comparison started by this instance is still queued or running."""
+        if not self.cancelled:
+            return False
+        with self.database.connect() as c:
+            rows = c.execute("SELECT job_id FROM edit_learning_jobs WHERE status IN ('QUEUED','RUNNING')").fetchall()
+        return any(row['job_id'] in self.cancelled for row in rows)
+
     def list(self):
         with self.database.connect() as c:
             rows = [dict(r) for r in c.execute('SELECT * FROM edit_learning_jobs ORDER BY rowid DESC')]

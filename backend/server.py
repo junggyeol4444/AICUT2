@@ -5,8 +5,9 @@ import json
 import mimetypes
 import os
 import shutil
+import threading
 from .output_destination import output_directory as validate_output_directory
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,6 +65,26 @@ def source_audio_from_project(project):
     return tracks > 0
 
 
+class RequestsInFlight:
+    """Counts API requests being handled; long ones (render, transcription) run inside a request."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.count = 0
+
+    def __enter__(self):
+        with self.lock:
+            self.count += 1
+
+    def __exit__(self, *error):
+        with self.lock:
+            self.count -= 1
+
+    def busy(self) -> bool:
+        with self.lock:
+            return self.count > 0
+
+
 @dataclass
 class Runtime:
     database: Database
@@ -84,6 +105,28 @@ class Runtime:
     model_selection: ModelSelection | None = None
     reference_queue: ReferenceQueue | None = None
     social: object | None = None
+    requests_in_flight: RequestsInFlight = field(default_factory=RequestsInFlight)
+
+    def activity(self) -> dict:
+        """Long work running in this app; the desktop app keeps the PC awake while it is not empty."""
+        kinds = []
+        if self.pipeline.has_running_jobs():
+            kinds.append('analysis')
+        if self.edit_learning and self.edit_learning.active():
+            kinds.append('learning')
+        if self.reference_queue and self.reference_queue.working:
+            kinds.append('reference')
+        if self.uploads.active():
+            kinds.append('upload')
+        if self.social and callable(getattr(self.social, 'active', None)) and self.social.active():
+            kinds.append('social_upload')
+        if self.model_selection and self.model_selection.busy():
+            kinds.append('model_comparison')
+        if self.tool_installer.status().get('status') in ('DOWNLOADING', 'VERIFYING'):
+            kinds.append('tool_install')
+        if self.requests_in_flight.busy():
+            kinds.append('request')
+        return {'busy': bool(kinds), 'kinds': kinds}
 
     def scheduled_uploads(self) -> object:
         if isinstance(self.uploads.client, UnconfiguredYouTubeClient):
@@ -199,6 +242,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 self.json({"status": "ok", "service": "aicut-local-runtime"})
+            elif path == '/api/runtime/activity':
+                self.json(self.runtime.activity())
             elif path == "/api/ready":
                 readiness = runtime_readiness(
                     self.runtime.database, self.runtime.readiness_storage, self.runtime.scheduler.status() if self.runtime.scheduler else {},
@@ -316,6 +361,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
 
     def do_POST(self) -> None:
+        tracker = getattr(self.runtime, 'requests_in_flight', None)
+        if not isinstance(tracker, RequestsInFlight):
+            return self._handle_post()
+        with tracker:
+            self._handle_post()
+
+    def _handle_post(self) -> None:
         path = urlparse(self.path).path
         if not self.runtime.auth.authorized(path, self.headers):
             return self.unauthorized()

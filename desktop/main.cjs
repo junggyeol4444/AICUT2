@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, Menu, safeStorage, powerSaveBlocker } = require('electron');
 const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { mkdirSync, appendFileSync, statSync, accessSync, constants, writeFileSync, readFileSync, existsSync, renameSync } = require('node:fs');
@@ -8,8 +8,9 @@ const { validateRequest, userPaths } = require('./policy.cjs');
 const { chooseStartup } = require('./editors.cjs');
 const { createLocalAI, needsLocalAI, requiredLocalModels } = require('./local-ai.cjs');
 const { preparePendingReferenceModels } = require('./reference-resume.cjs');
+const { createAwakeKeeper } = require('./awake.cjs');
 
-let child, window, origin, stopping = false, stopped = false;
+let child, window, origin, awake, stopping = false, stopped = false;
 let restartCount = 0;
 function readProfile() {
   const file=path.join(app.getPath('userData'),'profile.json');
@@ -214,6 +215,18 @@ else {
         if (new URL(url).origin !== origin) event.preventDefault();
       });
       await window.loadURL(origin);
+      if (!smoke) {
+        const logs = userPaths(app.getPath('userData')).logs;
+        awake = createAwakeKeeper({ blocker: powerSaveBlocker,
+          check: async () => {
+            if (!origin) throw new Error('runtime unavailable');
+            const response = await fetch(`${origin}/api/runtime/activity`, {headers:{Authorization:`Bearer ${key}`},redirect:'error'});
+            if (!response.ok) throw new Error(`activity ${response.status}`);
+            return response.json();
+          },
+          log: line => appendFileSync(path.join(logs, 'sidecar.log'), `${new Date().toISOString()} ${line}\n`) });
+        awake.start();
+      }
       if (smoke) {
         const result = await window.webContents.executeJavaScript(`(async () => {
           const request = async path => {
@@ -261,6 +274,7 @@ else {
   });
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
+    awake?.stop();
     if (stopped || !child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
     event.preventDefault();
     if (stopping) return;

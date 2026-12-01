@@ -315,6 +315,10 @@ class UploadManager:
             deadline = deadline.replace(tzinfo=timezone.utc)
         return deadline <= moment
 
+    def active(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
     def cancel(self, upload_id: str) -> bool:
         with self._lock:
             event = self._cancel.get(upload_id)

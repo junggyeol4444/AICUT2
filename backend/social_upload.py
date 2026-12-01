@@ -486,6 +486,10 @@ class SocialPublisher:
             self.config[name]['tokens'] = client.tokens
             self._save()
 
+    def active(self):
+        with self.lock:
+            return bool(self.cancel_events)
+
     def cancel(self, job_id):
         with self.lock:
             event = self.cancel_events.get(job_id)
