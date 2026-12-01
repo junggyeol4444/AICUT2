@@ -297,6 +297,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(self.runtime.database.list_events(path.split("/")[3]))
             elif path.startswith("/api/projects/") and path.endswith("/episodes"):
                 self.json(self.runtime.database.list_episodes(path.split("/")[3]))
+            elif path.startswith('/api/projects/') and path.endswith('/content-type'):
+                from .content_types import KINDS, LABELS
+                project_id = path.split('/')[3]
+                self.json({'requested': self.runtime.database.run_options(project_id).get('content_type', 'auto'),
+                           'resolved': self.runtime.database.content_type(project_id),
+                           'kinds': [{'kind': kind, 'label': LABELS[kind]} for kind in KINDS]})
             elif path.startswith("/api/projects/") and path.endswith("/logs"):
                 self.json(self.runtime.database.logs(path.split("/")[3]))
             elif path.startswith("/api/projects/") and path.endswith("/job"):
@@ -596,6 +602,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(self.runtime.database.activate_strategy_version(path.split("/")[3]))
             elif path.startswith("/api/strategies/") and path.endswith("/deactivate"):
                 self.json(self.runtime.database.deactivate_strategy_version(path.split("/")[3]))
+            elif path.startswith('/api/projects/') and path.endswith('/content-type'):
+                from .content_types import requested_kind
+                project_id = path.split('/')[3]
+                value = payload.get('content_type')
+                # The next run plans with this kind ('auto' = the model's estimate).
+                stored = 'auto' if requested_kind(value) is None else value
+                self.runtime.database.run_options(project_id, {'content_type': stored})
+                self.json({'requested': stored, 'resolved': self.runtime.database.content_type(project_id)})
             elif path.startswith('/api/projects/') and path.endswith('/discovery-evaluation'):
                 try:
                     self.json(save_evaluation(self.runtime.database, path.split('/')[3], payload))

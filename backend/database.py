@@ -149,8 +149,9 @@ def _remap_composed_evidence_conflicts(connection, manifest, *, include_episodes
 # schema.sql plus the column additions in ``_apply_schema``; databases made
 # before versioning report 0. Raise this and add an entry to ``MIGRATIONS``
 # for each later change.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # v2: activity_measurements table (created by schema.sql; nothing to convert).
+# v3: project_content_types table (created by schema.sql; nothing to convert).
 MIGRATIONS: dict[int, Any] = {}
 
 
@@ -1569,6 +1570,19 @@ class Database:
                 (project_id, measurement['version'], json.dumps(source_identity or {}, ensure_ascii=False),
                  json.dumps(measurement['leads'], ensure_ascii=False),
                  json.dumps(measurement.get('summary', {}), ensure_ascii=False), now()))
+
+    def save_content_type(self, project_id: str, content: dict[str, Any]) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                'INSERT INTO project_content_types(project_id,content_json,updated_at) VALUES(?,?,?) '
+                'ON CONFLICT(project_id) DO UPDATE SET content_json=excluded.content_json,updated_at=excluded.updated_at',
+                (project_id, json.dumps(content, ensure_ascii=False), now()))
+
+    def content_type(self, project_id: str) -> dict[str, Any] | None:
+        with self.connect() as connection:
+            row = connection.execute('SELECT content_json FROM project_content_types WHERE project_id=?',
+                                     (project_id,)).fetchone()
+        return json.loads(row['content_json']) if row else None
 
     def clear_activity(self, project_id: str) -> None:
         with self.connect() as connection:

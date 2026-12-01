@@ -466,7 +466,8 @@ class PipelineManager:
                     if not command:
                         raise ValueError('실행 환경에서 로컬 내용 분석 모델을 설정하세요.')
                     data = {**self.database.analysis_input(project_id, editing_context=options.get("_run_editing_context")),
-                            'production_mode': 'longform', 'reuse_discovered_events': True}
+                            'production_mode': 'longform', 'reuse_discovered_events': True,
+                            **({'content_type': options['content_type']} if options.get('content_type') else {})}
                     if any(str(arg).replace('\\', '/').endswith('backend/local_ai.py') for arg in command):
                         # Audio rows alone cannot establish which source produced
                         # them. Use only a verified coarse-audio record; precision
@@ -484,6 +485,7 @@ class PipelineManager:
                             runner, command, data, artifact_root / 'longform', float(media['duration_sec'])),
                         input_hash=input_hash)
                     manifest = produced['manifest']
+                    self._record_content_type(project_id, manifest)
                     self.database.import_analysis(project_id, manifest, append=True, remap_composed_conflicts=True)
                     if not manifest.get('episodes'):
                         self.database.update_status(project_id, 'EVALUATING', 100,
@@ -935,6 +937,9 @@ class PipelineManager:
             manifest_path = options.get("manifest_path")
             if producer_executable:
                 producer_input = self.database.analysis_input(project_id, editing_context=options.get("_run_editing_context"))
+                if options.get('content_type'):
+                    # 'auto' lets the producer estimate game / vlog / ASMR / general.
+                    producer_input['content_type'] = options['content_type']
                 producer_hash = self._hash_context.value
                 if discovery_executable:
                     producer_hash = discovery_state.digest([producer_hash,discovery_hash,discovered['manifest']])
@@ -1032,6 +1037,8 @@ class PipelineManager:
                     'audio_discovery_exclusion_reason':producer_input.get('audio_discovery_exclusion_reason'),
                     'understanding_context_exclusion':producer_input.get('understanding_context_exclusion'),
                     **({'activity_leads':producer_input['activity_leads']} if producer_input.get('activity_leads') else {}),
+                    **({'content_type':[producer_input['content_type'],'content-type-v1']}
+                       if producer_input.get('content_type') else {}),
                 }, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 produced = self._step(
                     project_id, "AI_PRODUCER", "PLANNING", 88, 94, cancel, resume, completed,
@@ -1041,6 +1048,7 @@ class PipelineManager:
                     input_hash=producer_hash,
                 )
                 manifest=produced['manifest']
+                self._record_content_type(project_id, manifest)
                 if producer_input.get('understanding_context_exclusion'):
                     for episode in manifest.get('episodes',[]):
                         episode.setdefault('metadata',{})['understanding_context_exclusion'] = (
@@ -1877,6 +1885,12 @@ class PipelineManager:
         if not isinstance(defaults, dict):
             raise ValueError("캘리브레이션 pipeline_options는 객체여야 합니다.")
         return {**defaults, **options, "calibration_profile_version": profile["measured_at"]}
+
+    def _record_content_type(self, project_id, manifest):
+        """Keep the kind the producer used (user's choice or its estimate) on the project."""
+        content = manifest.pop('content_type', None) if isinstance(manifest, dict) else None
+        if isinstance(content, dict) and content.get('kind'):
+            self.database.save_content_type(project_id, content)
 
     def _measure_activity(self, project_id, project, media, options, audio_paths, runner, cancel, resume, completed):
         """Picture-change and loudness leads over the whole source (resumable per chunk)."""

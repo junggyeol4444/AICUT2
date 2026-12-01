@@ -391,3 +391,10 @@ CREATE TABLE IF NOT EXISTS activity_measurements (
   summary_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
+
+-- Game / vlog / ASMR / general used for the default edit (backend/content_types.py).
+CREATE TABLE IF NOT EXISTS project_content_types (
+  project_id TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+  content_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

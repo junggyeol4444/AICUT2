@@ -363,6 +363,15 @@ def shorts_options(requested):
     return result
 
 
+def content_type_options(requested):
+    """Game / vlog / ASMR / general for the default edit; 'auto' asks the producer to estimate."""
+    from .content_types import KINDS
+    value = requested.get('content_type', 'auto')
+    if value not in ('auto', *KINDS):
+        raise ValueError('영상 종류는 자동·게임·브이로그·ASMR·일반 중에서 고르세요.')
+    return {'content_type': value}
+
+
 def activity_options(requested):
     """Continuous picture-change / loudness leads (backend/activity.py); on unless turned off."""
     enabled = requested.get('activity_analysis', True)
@@ -380,6 +389,7 @@ def production_options(settings, model_directory, requested, *, render_only=Fals
         options.update(broadcast_audio_options(settings, requested))
         options.update(speaker_diarization_options(settings, requested))
         options.update(activity_options(requested))
+        options.update(content_type_options(requested))
     if 'subtitle_alignment' not in options:
         alignment = subtitle_alignment_options(settings)
         if alignment:

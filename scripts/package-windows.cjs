@@ -20,6 +20,7 @@ async function main() {
     '--add-data', `${path.resolve('backend/alignment_benchmark.py')}:backend`,
     '--add-data', `${path.resolve('backend/sound_grounding.py')}:backend`,
     '--add-data', `${path.resolve('backend/mixed_sound_grounding.py')}:backend`,
+    '--add-data', `${path.resolve('backend/content_types.py')}:backend`,
     '--add-data', `${path.resolve('backend/speech_correspondence.py')}:backend`,
     '--add-data', `${path.resolve('backend/learning_provenance.py')}:backend`,
     '--add-data', `${path.resolve('backend/paired_fades.py')}:backend`, '--add-data', `${path.resolve('backend/paired_cross_transitions.py')}:backend`, '--add-data', `${path.resolve('backend/paired_framing.py')}:backend`,

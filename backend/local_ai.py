@@ -25,6 +25,7 @@ try:
     from .learning_provenance import reviewed_fade_measurement
     from .sound_grounding import find_sound_support
     from .mixed_sound_grounding import record_mixed_sound_context
+    from . import content_types
 except ImportError:
     # Frozen desktop sidecar launches this worker as a standalone extracted file.
     from longform_transport import extract_longform_evidence, recheck_unquoted_longform_evidence, pack_longform_records
@@ -36,6 +37,7 @@ except ImportError:
     from learning_provenance import reviewed_fade_measurement
     from sound_grounding import find_sound_support
     from mixed_sound_grounding import record_mixed_sound_context
+    import content_types
 
 
 EDITING_EXAMPLE_GUIDANCE = '''Use editing examples only as user-reviewed style preferences, never as evidence about this source.
@@ -5157,11 +5159,19 @@ def produce(args):
     combined_checkpoint = lambda suffix: model_checkpoint(suffix, *combined_identity)
     combined_cache_enabled = all(combined_identity)
     longform = data.get('production_mode', 'longform') == 'longform'
+    # Game / vlog / ASMR / general: the user's choice, else the model's estimate from
+    # the analysis evidence. The kind's default rules fill what the selected style lacks.
+    content = content_types.resolve(data, args.ollama_model, chat, checkpoint=text_checkpoint('content-type'))
+    # Planning prompts read name/category/rules only; effects and style signatures keep the stored style.
+    planning_style = content_types.style_for(data.get('editing_style'), content)
+
+    def with_content(manifest):
+        return {**manifest, 'content_type': content} if content else manifest
     channel_patterns = channel_strategy_patterns(data)
     planning_patterns = [*data.get('production_patterns', []), *channel_patterns]
     examples = data.get('reviewed_editing_examples', [])
-    if data.get('editing_style'):
-        examples = [{'selected_style': {key:data['editing_style'].get(key) for key in ('name','category','rules')}}] + examples
+    if planning_style:
+        examples = [{'selected_style': {key:planning_style.get(key) for key in ('name','category','rules')}}] + examples
     rows = sorted(data['transcript'], key=lambda x: (x['start_sec'], x['end_sec']))
     audio_observations=data.get('audio_discovery_observations',data.get('observations',[]))
     if not isinstance(audio_observations,list):
@@ -5208,7 +5218,7 @@ def produce(args):
             if sampled_audio_context(audio_observations,0,math.inf):
                 if audio_candidates is None:
                     raise ModelEvidenceUncertain('소리 후보를 판단하지 못했습니다. 콘텐츠 없음으로 확정하지 않습니다. '+str(audio_error or ''))
-                output.write_text(json.dumps(audio_candidates,ensure_ascii=False,indent=2),encoding='utf-8')
+                output.write_text(json.dumps(with_content(audio_candidates),ensure_ascii=False,indent=2),encoding='utf-8')
                 print('AUDIO_CANDIDATES: sound and event boundaries require review',flush=True)
                 return
             raise ModelEvidenceUncertain('대사와 화면 분석 근거가 없어 콘텐츠를 판단할 수 없습니다. 화면 분석을 실행한 뒤 다시 시도하세요.')
@@ -5232,7 +5242,7 @@ def produce(args):
             for episode in manifest['episodes']:
                 episode.setdefault('metadata',{})['audio_discovery_error']='소리 후보를 검토하지 못했습니다. '+str(audio_error)
         apply_editing_style(args.ollama_model,manifest,[],data.get('editing_style'),data.get('reviewed_editing_examples',[]),source_frame_rate(data),source_media_duration(data))
-        output.write_text(json.dumps(manifest,ensure_ascii=False), encoding='utf-8')
+        output.write_text(json.dumps(with_content(manifest),ensure_ascii=False), encoding='utf-8')
         print('VISUAL_EDIT_DRAFT: human review required' if manifest['episodes'] else
               'VISUAL_CANDIDATES: temporal inspection required' if manifest['candidates']
               else 'NO_CONTENT: no usable observed evidence', flush=True)
@@ -5487,7 +5497,7 @@ The later global planner decides the full video's topic and structure.'''
         speech_audio_context=dialogue_audio_samples(audio_observations,rows,target_ids)
         story = {**story, **({'dialogue_visual_context':speech_visual_context} if speech_visual_context else {}),
                  **({'dialogue_audio_context':speech_audio_context} if speech_audio_context else {}),
-                 'selected_editing_rules': (data.get('editing_style') or {}).get('rules', {}),
+                 'selected_editing_rules': (planning_style or {}).get('rules', {}),
                  'reviewed_editing_examples': data.get('reviewed_editing_examples', [])}
         report_progress(args.output, f'편집 후보 {i+1}/{len(selections)} · 대사 정리 및 맥락 검토 중', i, len(selections))
         vision_model = getattr(args, 'vision_model', None)
@@ -5704,11 +5714,11 @@ The later global planner decides the full video's topic and structure.'''
     elif visual_candidates:
         connect_mixed_visual_candidates(args.ollama_model, manifest, visual_frames, rows, visual_candidates,
             checkpoint=combined_checkpoint('mixed-visual-plan'),
-            editing_context={'editing_style':data.get('editing_style'),
+            editing_context={'editing_style':planning_style,
                              'reviewed_editing_examples':data.get('reviewed_editing_examples',[])})
         plan_mixed_sequence(args.ollama_model,manifest,rows,
             checkpoint=combined_checkpoint('mixed-joint-order'),
-            editing_context={'editing_style':data.get('editing_style'),
+            editing_context={'editing_style':planning_style,
                              'reviewed_editing_examples':data.get('reviewed_editing_examples',[])})
     if sound_support:
         used_sound = record_retained_sound_dialogue(manifest, refined, proposed, dialogue_leads, rows)
@@ -5720,7 +5730,7 @@ The later global planner decides the full video's topic and structure.'''
             if candidate['candidate_id'] in sound_support:
                 candidate['decision_reason'] += ' · 관련 대사나 화면을 찾았지만 최종 롱폼에 이 근거가 남았는지 확인되지 않았습니다.'
     apply_editing_style(args.ollama_model, manifest, rows, data.get('editing_style'), data.get('reviewed_editing_examples', []),source_frame_rate(data),source_media_duration(data))
-    Path(args.output).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    Path(args.output).write_text(json.dumps(with_content(manifest), ensure_ascii=False, indent=2), encoding='utf-8')
 
 
 def effect_frame_rate(value):
