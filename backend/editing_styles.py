@@ -62,6 +62,7 @@ def validate_style(value, *, verify_bgm=False):
             _verify_bgm_audio(settings['bgm_path'])
     if any(float(settings.get(key,0))<0 for key in ('bgm_fade_in_sec','bgm_fade_out_sec','transition_sec')):raise ValueError('편집 시간은 음수일 수 없습니다.')
     if 'zoom_ratio' in settings and not 1<=float(settings['zoom_ratio'])<=1.5:raise ValueError('현재 확대 적용 범위는 1~1.5배입니다.')
+    if settings.get('zoom_motion') not in (None,'static','push_in'):raise ValueError('확대 움직임은 고정 또는 점점 확대만 선택할 수 있습니다.')
     from .visual_effects import (VisualEffectError, validate_color_grade, validate_cross_transition_setting,
                                  validate_overlay)
     try:

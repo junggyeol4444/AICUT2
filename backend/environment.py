@@ -153,10 +153,10 @@ def motion_repair_options(settings):
 def merge_run_options(saved, current, requested, *, render_only=False, only_incomplete=False):
     current = dict(current)
     for name in ('stt_executable', 'producer_executable', 'understanding_executable', 'vision_executable', 'audio_executable',
-                 'speaker_executable'):
+                 'speaker_executable', 'framing_executable'):
         old, new = saved.get(name, []), list(current.get(name, []))
         for index, arg in enumerate(new):
-            for worker in ('local_ai.py','broadcast_audio_worker.py','speaker_worker.py'):
+            for worker in ('local_ai.py','broadcast_audio_worker.py','speaker_worker.py','framing_worker.py'):
                 suffix='/backend/'+worker
                 previous=next((str(item) for item in old if str(item).replace('\\','/').endswith(suffix)),None)
                 if previous and str(arg).replace('\\','/').endswith(suffix):
@@ -170,12 +170,15 @@ def merge_run_options(saved, current, requested, *, render_only=False, only_inco
         # Rendering can re-edit and re-recognize retained speech. Use the user's
         # current model/track, even though source analysis itself is not rerun.
         keys = {'subtitle_alignment', 'motion_repair', 'producer_executable',
-                'stt_executable', 'stt_track_index', 'language'}
+                'stt_executable', 'stt_track_index', 'language', 'framing_executable',
+                'shorts_vertical_mode', 'shorts_facecam_region'}
         current = {k: v for k, v in current.items() if k in keys}
     result = {**saved, **current, **requested, 'render_only': render_only,
               'only_incomplete': bool(render_only and only_incomplete)}
     if requested.get('speaker_diarization') is False:
         result.pop('speaker_executable', None)
+    if requested.get('framing_detection') is False:
+        result.pop('framing_executable', None)
     if (requested.get('broadcast_audio_analysis') is False and
             any(str(arg).replace('\\','/').endswith('/backend/broadcast_audio_worker.py')
                 for arg in saved.get('audio_executable',[]))):
@@ -315,9 +318,56 @@ def speaker_diarization_options(settings, requested):
     return {'speaker_executable': command}
 
 
+def framing_options(settings, requested):
+    """Optional subject framing: a local person detector run on retained cuts at render time."""
+    enabled = requested.get('framing_detection', False)
+    allow = requested.get('framing_download', False)
+    if type(enabled) is not bool or type(allow) is not bool:
+        raise ValueError('인물 위치 찾기와 모델 다운로드 선택값을 확인하세요.')
+    if not enabled:
+        return {}
+    directory = settings.get('model_download_directory', '')
+    if not isinstance(directory, str) or not directory.strip() or not Path(directory).is_absolute():
+        raise ValueError('인물 위치 찾기를 위해 실행 환경에서 모델 저장 폴더를 선택하세요.')
+    python = settings.get('python_executable') or shutil.which('python') or shutil.which('python3')
+    if not python:
+        raise ValueError('인물 위치 찾기에 사용할 Python을 설정하세요.')
+    score = requested.get('framing_min_score', 0.5)
+    if type(score) not in (int, float) or not math.isfinite(score) or not 0 < score < 1:
+        raise ValueError('인물 검출 기준 점수는 0과 1 사이 숫자로 입력하세요.')
+    ffmpeg = (str(Path(settings['ffmpeg_directory']) / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'))
+              if settings.get('ffmpeg_directory') else 'ffmpeg')
+    command = [python, '-X', 'utf8', str(Path(__file__).with_name('framing_worker.py')),
+               '--model-directory', directory, '--device', settings['device'], '--ffmpeg', ffmpeg,
+               '--min-score', repr(float(score))]
+    if allow:
+        command.append('--allow-download')
+    return {'framing_executable': command}
+
+
+def shorts_options(requested):
+    """Validate the portrait (Shorts) layout chosen for this run."""
+    from .visual_effects import VERTICAL_MODES, VisualEffectError, validate_region
+    result = {}
+    if 'shorts_vertical_mode' in requested:
+        if requested['shorts_vertical_mode'] not in VERTICAL_MODES:
+            raise ValueError('Shorts 화면 구성을 확인하세요.')
+        result['shorts_vertical_mode'] = requested['shorts_vertical_mode']
+    if requested.get('shorts_facecam_region') is not None:
+        try:
+            result['shorts_facecam_region'] = validate_region(requested['shorts_facecam_region'], '페이스캠 영역')
+        except VisualEffectError as error:
+            raise ValueError(str(error)) from error
+    if result.get('shorts_vertical_mode') == 'split_facecam' and 'shorts_facecam_region' not in result:
+        raise ValueError('페이스캠 위아래 구성에는 원본 화면의 페이스캠 영역을 입력하세요.')
+    return result
+
+
 def production_options(settings, model_directory, requested, *, render_only=False):
     """Use the same selected local tools for desktop and editor MP4 production."""
     options = stt_options(settings, model_directory)
+    options.update(framing_options(settings, requested))
+    options.update(shorts_options(requested))
     if not render_only:
         options.update(broadcast_audio_options(settings, requested))
         options.update(speaker_diarization_options(settings, requested))

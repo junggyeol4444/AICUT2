@@ -31,6 +31,8 @@ export function pictureEffectsHtml(settings = {}, escape) {
       `<label>${label}<input type="number" step="any" data-color-grade="${key}" value="${escape(color[key] ?? '')}"></label>`).join('')}
     <label>느린 재생·리플레이 속도 (0.25~1 미만, 비우면 사용 안 함)<input type="number" step="any" min="0.25" max="0.99"
       data-playback-rate value="${escape(settings.playback_rate ?? '')}"></label>
+    <label>확대 움직임<select data-zoom-motion><option value="">고정 확대</option>
+      <option value="push_in"${settings.zoom_motion === 'push_in' ? ' selected' : ''}>컷 동안 점점 확대</option></select></label>
     <label>컷 사이 화면 전환 (비우면 사용 안 함)<select data-cross-transition-type><option value="">사용 안 함</option>
       ${Object.entries(crossTransitionTypes).map(([key,label]) =>
         `<option value="${key}"${transition.type === key ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
@@ -69,6 +71,9 @@ export function pictureEffectsPayload(panel) {
     if (!Number.isFinite(value) || value < 0.25 || value >= 1) throw Error('느린 재생 속도는 0.25 이상 1 미만으로 입력하세요.');
     result.playback_rate = value;
   }
+  const zoomMotion = panel.querySelector('[data-zoom-motion]')?.value ?? '';
+  if (zoomMotion && zoomMotion !== 'push_in') throw Error('확대 움직임을 다시 선택하세요.');
+  if (zoomMotion) result.zoom_motion = zoomMotion;
   const transitionType = panel.querySelector('[data-cross-transition-type]')?.value ?? '';
   const transitionDuration = panel.querySelector('[data-cross-transition-duration]')?.value ?? '';
   if (transitionType) {

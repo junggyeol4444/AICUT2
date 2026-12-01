@@ -9,9 +9,10 @@ from fractions import Fraction
 from .environment import find_tool
 from .playback_clock import verify_audio_clock
 from .timeline_clock import cut_frame_clock, learned_cue_clock, sampled_fade_frames
-from .visual_effects import (CROSS_TRANSITIONS, VisualEffectError, atempo_chain, color_filter,
-                             cross_transition_frames, output_span, playback_rate, transition_source_handles,
-                             validate_cross_transitions, validate_visual_effect)
+from .visual_effects import (CROSS_TRANSITIONS, VERTICAL_MODES, VisualEffectError, atempo_chain, color_filter,
+                             cross_transition_frames, output_span, playback_rate, subject_crop_filters,
+                             transition_source_handles, validate_cross_transitions, validate_region,
+                             validate_visual_effect, zoom_filters)
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -44,6 +45,10 @@ class RenderPlan:
     monochrome_cuts: tuple[int, ...] = ()
     cross_transitions: tuple[dict, ...] = ()
     source_duration_sec: float | None = None
+    # Portrait outputs (Shorts): 'auto' crops around a measured subject when the
+    # cut has one and otherwise fills with a blurred copy of the whole picture.
+    vertical_mode: str = 'auto'
+    facecam_region: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,15 @@ def validate_plan(plan: RenderPlan) -> tuple[dict, ...]:
             raise RenderError(str(error)) from error
         if any(plan.repaired_video_paths):
             raise RenderError('녹화 끊김 보정 영상에는 원본 여유 구간이 없어 화면 전환을 함께 적용할 수 없습니다.')
+    if plan.vertical_mode not in VERTICAL_MODES:
+        raise RenderError('지원하지 않는 세로 화면 구성입니다.')
+    if plan.vertical_mode == 'split_facecam':
+        if plan.facecam_region is None:
+            raise RenderError('페이스캠 위아래 구성에는 원본 화면의 페이스캠 영역이 필요합니다.')
+        try:
+            validate_region(plan.facecam_region, '페이스캠 영역')
+        except VisualEffectError as error:
+            raise RenderError(str(error)) from error
     for expected, cut in enumerate(active, 1):
         start = _number(cut.get("source_start_sec"), "source_start_sec")
         end = _number(cut.get("source_end_sec"), "source_end_sec")
@@ -192,13 +206,53 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
         pre_frames = layout['pre'][index] if layout else 0
         post_frames = layout['post'][index] if layout else 0
         pre_out = float(Fraction(pre_frames, 1) / Fraction(layout['rate'])) if layout else 0.0
-        video_filters = [
+        head_filters = [
             f"trim=start={video_start:.6f}:end={video_end:.6f}" if layout else f"trim=start={start:.3f}:end={end:.3f}",
             "setpts=PTS-STARTPTS",
             *([f"setpts=PTS/{rate:.9g}"] if rate != 1 else []),
-            f"scale={plan.width}:{plan.height}:force_original_aspect_ratio=decrease",
-            f"pad={plan.width}:{plan.height}:(ow-iw)/2:(oh-ih)/2",
         ]
+        effect = validate_visual_effect(cut.get("visual_effect"))
+        focus = effect.get('focus')
+        push_in = []
+        video_source = f"[{video_index}:v:0]"
+        framing_chains = []
+        portrait = plan.height > plan.width
+        mode = plan.vertical_mode if portrait else None
+        if mode == 'auto':
+            mode = 'subject_crop' if focus else 'blur_fill'
+        if mode == 'subject_crop':
+            video_filters = [*head_filters, *subject_crop_filters(plan.width, plan.height, focus)]
+        elif mode in ('blur_fill', 'split_facecam') and not audio_only:
+            W, H = plan.width, plan.height
+            if mode == 'blur_fill':
+                # The whole picture stays visible; a blurred, filled copy replaces black bars.
+                framing_chains = [
+                    f"{video_source}{','.join(head_filters)},split=2[fb{index}][ff{index}]",
+                    f"[fb{index}]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+                    f"gblur=sigma=24,eq=brightness=-0.08[fbg{index}]",
+                    f"[ff{index}]scale={W}:{H}:force_original_aspect_ratio=decrease[ffg{index}]",
+                    f"[fbg{index}][ffg{index}]overlay=(W-w)/2:(H-h)/2,setsar=1[vfr{index}]",
+                ]
+            else:
+                region = plan.facecam_region
+                top = max(2, int(round(H * 0.4 / 2)) * 2)
+                bottom = H - top
+                framing_chains = [
+                    f"{video_source}{','.join(head_filters)},split=2[fc{index}][fg{index}]",
+                    f"[fc{index}]crop=w='iw*{region['width']:.6g}':h='ih*{region['height']:.6g}'"
+                    f":x='iw*{region['x']:.6g}':y='ih*{region['y']:.6g}',"
+                    f"scale={W}:{top}:force_original_aspect_ratio=increase,crop={W}:{top},setsar=1[fct{index}]",
+                    f"[fg{index}]{','.join(subject_crop_filters(W, bottom, focus))},setsar=1[fgb{index}]",
+                    f"[fct{index}][fgb{index}]vstack[vfr{index}]",
+                ]
+            video_source = f"[vfr{index}]"
+            video_filters = []
+        else:
+            video_filters = [
+                *head_filters,
+                f"scale={plan.width}:{plan.height}:force_original_aspect_ratio=decrease",
+                f"pad={plan.width}:{plan.height}:(ow-iw)/2:(oh-ih)/2",
+            ]
         output_cut_duration = float(Fraction(clock[1][index], 1) / clock[0]) if clock else duration
         transition_filters = []
         learned_intervals = 0
@@ -228,11 +282,18 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
                     transition_filters.append(f'fade=t={direction}:st={first + pre_out if pre_out else first}:d={seconds}')
         if not clock:
             video_filters.extend(transition_filters)
-        effect = validate_visual_effect(cut.get("visual_effect"))
         if effect.get("type") == "zoom":
             ratio = min(max(float(effect.get("ratio", 1.08)), 1.0), 1.5)
-            zoom_w, zoom_h = int(plan.width / ratio), int(plan.height / ratio)
-            video_filters.append(f"crop={zoom_w}:{zoom_h}:(iw-ow)/2:(ih-oh)/2,scale={plan.width}:{plan.height}")
+            # On the output canvas the subject sits where the framing put it:
+            # landscape keeps the source position, a subject crop centres it.
+            zoom_focus = (focus if mode is None else
+                          {'x': 0.5, 'y': focus['y']} if focus and mode == 'subject_crop' else None)
+            if effect.get('zoom_motion') == 'push_in' and clock:
+                # Runs after the frame clock so each output frame gets one zoom step.
+                push_in = zoom_filters(plan.width, plan.height, ratio, zoom_focus, 'push_in',
+                                       pre_frames + clock[1][index], clock[0])
+            else:
+                video_filters.extend(zoom_filters(plan.width, plan.height, ratio, zoom_focus))
         if effect.get("color"):
             video_filters.append(color_filter(effect["color"]))
         if index in monochrome:
@@ -276,14 +337,16 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
             if layout:
                 video_filters.append('format=yuv420p')
         if clock:
+            video_filters.extend(push_in)
             video_filters.extend(transition_filters)
         if not audio_only:
+            chains.extend(framing_chains)
             if overlay_chains:
-                chains.append(f"[{video_index}:v:0]{','.join(pre_filters)}[vpre{index}]")
+                chains.append(f"{video_source}{','.join(pre_filters)}[vpre{index}]")
                 chains.extend(overlay_chains)
                 chains.append(f"{overlay_output}{','.join(video_filters) or 'null'}[v{index}]")
             else:
-                chains.append(f"[{video_index}:v:0]{','.join(pre_filters + video_filters)}[v{index}]")
+                chains.append(f"{video_source}{','.join(pre_filters + video_filters)}[v{index}]")
         if not plan.source_has_audio:
             # A video without an audio stream still needs a finite base track
             # for concat and for mixing the user's selected music or effects.

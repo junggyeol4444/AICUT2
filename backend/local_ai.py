@@ -6331,7 +6331,8 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                 for value in decision.get('zoom_cuts',[]):
                     previous = cuts[index(value)].get('visual_effect') or {}
                     cuts[value]['visual_effect']={**{k:v for k,v in previous.items() if k!='type'},
-                                                  'type':'zoom','ratio':settings['zoom_ratio']}
+                                                  'type':'zoom','ratio':settings['zoom_ratio'],
+                                                  **({'zoom_motion':'push_in'} if settings.get('zoom_motion')=='push_in' else {})}
             for value, effect in picture_effects.items():
                 current = cuts[value].get('visual_effect') or {}
                 merged = {**current, **{k: v for k, v in effect.items() if k in ('color', 'overlays')}}

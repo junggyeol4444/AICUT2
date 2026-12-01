@@ -594,6 +594,18 @@ function newProjectModal() {
   <label>최대 화자 수 (선택)<input type="number" min="1" step="1" id="speaker-max-count" placeholder="비우면 AI가 목소리로 판단"></label>
   <label><input type="checkbox" id="speaker-diarization-download"> 모델이 없으면 선택한 모델 폴더에 다운로드 허용 (약 400MB)</label>
   <p>대사 구간마다 목소리 특징을 비교해 SPEAKER_01, SPEAKER_02처럼 묶습니다. 사람 이름이나 신원은 확인하지 않습니다. 기본 기준 0.9는 영어 낭독 음성 4명 시험에서 네 명을 모두 나눈 값입니다(0.86은 두 명을 합침). 한국어 방송에서는 측정하지 않았으니 결과를 보고 조정하세요. 같은 사람이 여러 화자로 나뉘면 낮추고, 다른 사람이 합쳐지면 높이세요. 1초보다 짧은 대사는 화자를 정하지 않습니다.</p></details>
+  <details class="source-path-panel"><summary>인물 기준 화면 · Shorts 세로 화면</summary>
+  <label><input type="checkbox" id="framing-enabled"> 컷마다 주 인물 위치를 찾아 확대와 세로 화면의 기준으로 쓰기</label>
+  <label>인물 검출 기준 점수 (0~1)<input type="number" min="0.01" max="0.99" step="0.01" id="framing-min-score" value="0.5"></label>
+  <label><input type="checkbox" id="framing-download"> 모델이 없으면 선택한 모델 폴더에 다운로드 허용 (약 80MB)</label>
+  <label>Shorts 세로 화면 구성<select id="shorts-vertical-mode">
+    <option value="auto">자동: 인물이 있으면 인물 기준 자르기, 없으면 흐린 배경 채우기</option>
+    <option value="subject_crop">인물 기준으로 세로 자르기</option>
+    <option value="blur_fill">화면 전체 + 흐린 배경 채우기</option>
+    <option value="split_facecam">위: 페이스캠 / 아래: 게임 화면</option></select></label>
+  <fieldset id="shorts-facecam-region"><legend>원본 화면의 페이스캠 영역 (위아래 구성일 때, 0~1 비율)</legend>
+    ${[['x','왼쪽 위치'],['y','위쪽 위치'],['width','너비'],['height','높이']].map(([key,label])=>`<label>${label}<input type="number" min="0" max="1" step="0.01" data-facecam="${key}"></label>`).join('')}</fieldset>
+  <p>인물 위치는 사람 형태를 찾는 로컬 모델의 추정이며 누구인지 확인하지 않습니다. 그림체 캐릭터나 작은 페이스캠은 찾지 못할 수 있습니다. 기준 점수 0.5는 모델 예제의 값이며 방송 화면으로 측정한 값이 아닙니다. Shorts는 1080×1920 세로 영상으로 만듭니다.</p></details>
   <div class="form-grid"><label>목표 길이 힌트<input id="duration-hint" placeholder="AI가 결정 · 필요하면 원하는 방향 입력"></label>
   <label>채널 이름<input id="channel-ref" placeholder="내 채널"></label>
   <label>적용할 편집법<select id="editing-style"><option value="">선택 안 함</option>${state.editingStyles.map(s=>`<option value="${escapeHtml(s.style_id)}">${escapeHtml(s.category)} / ${escapeHtml(s.name)}</option>`).join('')}</select></label><label>캘리브레이션<select id="calibration-profile"><option value="">선택 안 함</option>${state.calibrations.map(p=>`<option value="${escapeHtml(p.profile_id)}">${escapeHtml(p.name)} · ${escapeHtml(p.channel_ref)}</option>`).join('')}</select></label></div>
@@ -931,12 +943,30 @@ function bindCommon() {
     if(speakerEnabled&&!(Number.isFinite(speakerThreshold)&&speakerThreshold>0&&speakerThreshold<1)){showActionError(new Error('화자 유사도 기준은 0과 1 사이로 입력하세요.'));return}
     const speakerMax=speakerMaxText?Number(speakerMaxText):null;
     if(speakerEnabled&&speakerMax!==null&&!(Number.isInteger(speakerMax)&&speakerMax>=1)){showActionError(new Error('최대 화자 수는 비우거나 1 이상의 정수로 입력하세요.'));return}
+    const framingEnabled=Boolean($('#framing-enabled')?.checked),framingScore=Number($('#framing-min-score')?.value);
+    if(framingEnabled&&!String(settings.model_download_directory||'').trim()){showActionError(new Error('실행 환경에서 인물 위치 모델을 저장할 폴더를 선택하세요.'));return}
+    if(framingEnabled&&!(Number.isFinite(framingScore)&&framingScore>0&&framingScore<1)){showActionError(new Error('인물 검출 기준 점수는 0과 1 사이로 입력하세요.'));return}
+    const verticalMode=$('#shorts-vertical-mode')?.value||'auto';
+    const facecamInputs=[...document.querySelectorAll('[data-facecam]')];
+    const facecamFilled=facecamInputs.filter(input=>input.value.trim()!=='');
+    let facecamRegion=null;
+    if(facecamFilled.length){
+      if(facecamFilled.length!==4){showActionError(new Error('페이스캠 영역은 네 값을 모두 입력하세요.'));return}
+      facecamRegion=Object.fromEntries(facecamInputs.map(input=>[input.dataset.facecam,Number(input.value)]));
+      const {x,y,width,height}=facecamRegion;
+      if(![x,y,width,height].every(Number.isFinite)||x<0||y<0||width<=0||height<=0||x+width>1||y+height>1){
+        showActionError(new Error('페이스캠 영역은 화면 안의 0~1 비율로 입력하세요.'));return}
+    }
+    if(verticalMode==='split_facecam'&&!facecamRegion){showActionError(new Error('페이스캠 위아래 구성에는 페이스캠 영역을 입력하세요.'));return}
+    const framingOptions={...(framingEnabled?{framing_detection:true,framing_min_score:framingScore,
+      framing_download:Boolean($('#framing-download')?.checked)}:{}),shorts_vertical_mode:verticalMode,
+      ...(facecamRegion?{shorts_facecam_region:facecamRegion}:{})};
     const speakerOptions=speakerEnabled?{speaker_diarization:true,speaker_similarity_threshold:speakerThreshold,
       speaker_diarization_download:Boolean($('#speaker-diarization-download')?.checked),...(speakerMax!==null?{speaker_max_count:speakerMax}:{})}:{};
     const name=path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/,'')||'새 생방송';
     const project=await mutate(()=>api.createProject({file_path:path,name,target_duration_hint:$('#duration-hint').value.trim()||'AI',channel_ref:$('#channel-ref').value.trim()||null,calibration_profile_id:$('#calibration-profile').value||null}));
     if(!project)return;
-    const run=await mutate(()=>api.runProject(project.project_id,{options:{render:true,render_output_directory:output,analysis_workspace_directory:workspace,...soundOptions,...speakerOptions,editing_style_id:$('#editing-style')?.value||null}}));
+    const run=await mutate(()=>api.runProject(project.project_id,{options:{render:true,render_output_directory:output,analysis_workspace_directory:workspace,...soundOptions,...speakerOptions,...framingOptions,editing_style_id:$('#editing-style')?.value||null}}));
     if(!run)return;
     state.modal=null;$('#modal-root').innerHTML='';toast('프로젝트를 만들고 미디어 파싱을 시작했습니다.');
     const rows=await api.projects();state.projects=rows.map(normalizeProject);await openProject(project.project_id);

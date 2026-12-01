@@ -17,6 +17,7 @@ from .audio import run_audio_analyzer
 from .audio_provenance import audio_observation_fingerprint, builtin_audio_settings
 from .media import check_disk_capacity, probe_media, source_file_identity
 from .speakers import apply_speaker_tags, assign_speakers, speaker_model_identity, speaker_request
+from .framing import apply_focus, framing_model_identity, framing_request, measure_framing
 from .model_identity import get_local_model_digest
 from .longterm import run_window_understanding
 from .learned_subtitle_style import apply_subtitle_observations, caption_review_rows, subtitle_observation_catalog
@@ -1456,6 +1457,26 @@ class PipelineManager:
                 progress = self._chunk_progress(97, 100, index, len(episodes))
                 episode_id = episode["episode_id"]
                 timeline = self.database.get_timeline(episode_id)
+                shorts = episode.get('target_type') == 'SHORTS'
+                # Shorts are portrait videos; the long-form size stays the user's render size.
+                output_width = int(options.get('shorts_width', 1080) if shorts else options.get('render_width', 1920))
+                output_height = int(options.get('shorts_height', 1920) if shorts else options.get('render_height', 1080))
+                framing_signature = None
+                if options.get('framing_executable') and framing_request(timeline):
+                    framing_command = options['framing_executable']
+                    framing_signature = {
+                        'version': 'subject-framing-v1', 'command': framing_command,
+                        'model_identity': framing_model_identity(framing_command) or {'uncacheable_run': uuid.uuid4().hex},
+                        'source': self._file_identity(project['file_path']), 'cuts': framing_request(timeline)}
+                    framing = self._step(
+                        project_id, f'FRAMING_{episode_id}', 'RENDERING', 97, 97, cancel, True, completed,
+                        lambda timeline=timeline, episode_id=episode_id: measure_framing(
+                            framing_command, project['file_path'], timeline,
+                            artifact_root / 'framing' / episode_id, runner),
+                        input_hash=hashlib.sha256(json.dumps(framing_signature, sort_keys=True, ensure_ascii=False,
+                                                             default=str).encode()).hexdigest())
+                    timeline = apply_focus(timeline, framing)
+                    framing_signature = framing.get('focus')
                 run_style, run_examples = episode_options.get('_run_editing_context') or (None, [])
                 subtitle_observations = [item for example in run_examples if isinstance(example, dict)
                     for item in (example.get('style_observations') or []) if isinstance(item, dict)
@@ -1466,7 +1487,7 @@ class PipelineManager:
                 automatic_style = bool(run_style and subtitle_observations and not external_subtitle and not subtitle_style)
                 if not subtitle_style and options.get('basic_subtitles',
                         bool(episode.get('metadata', {}).get('basic_edit_version')) or automatic_style):
-                    subtitle_style = default_subtitle_style(int(options.get('render_height', 1080)))
+                    subtitle_style = default_subtitle_style(output_height)
                 if episode.get('metadata',{}).get('analysis_modality')=='visual_only' and not transcript:
                     subtitle_style=None  # Never turn frame descriptions into invented spoken subtitles.
                 automatic_style = automatic_style and bool(subtitle_style)
@@ -1478,6 +1499,9 @@ class PipelineManager:
                     # Reusing an ASS from another FPS breaks that shared clock.
                     'frame_rate': media.get('frame_rate') or None,
                     'style_edit_plan': episode.get('metadata', {}).get('style_edit_plan'),
+                    **({'portrait_output': [output_width, output_height, options.get('shorts_vertical_mode', 'auto'),
+                                            options.get('shorts_facecam_region')]} if shorts else {}),
+                    **({'subject_focus': framing_signature} if framing_signature else {}),
                 }, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 subtitle_hash = episode_hash
                 if automatic_style:
@@ -1489,6 +1513,7 @@ class PipelineManager:
                         alignment, timing_cuts, transcript, subtitle_style, media.get('frame_rate'),
                         [options.get(key) for key in ('render_width', 'render_height', 'stt_executable',
                                                        'stt_track_index', 'language')],
+                        *([[output_width, output_height]] if shorts else []),
                     ], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                 output_path = render_root / f"{episode_id}.mp4"
                 style_plan = episode.get('metadata', {}).get('style_edit_plan') or {}
@@ -1526,7 +1551,7 @@ class PipelineManager:
                             lambda episode_id=episode_id, subtitle_style=subtitle_style: self._generate_subtitles(
                                 timeline, transcript, subtitle_style,
                                 artifact_root / "subtitles" / f"{episode_id}.ass",
-                                int(options.get("render_width", 1920)), int(options.get("render_height", 1080)),
+                                output_width, output_height,
                                 source=project['file_path'], alignment=alignment, runner=runner,
                                 save_output_cues=save_output_cues,
                                 frame_rate=media.get('frame_rate') or None,
@@ -1555,8 +1580,8 @@ class PipelineManager:
                             ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
                             selected = self._step(project_id, f'SUBTITLE_STYLE_{episode_id}', 'RENDERING', 97, 97,
                                 cancel, True, completed, lambda: apply_subtitle_observations(
-                                    subtitle_result, subtitle_style, int(options.get('render_width', 1920)),
-                                    int(options.get('render_height', 1080)), model, catalog, context,
+                                    subtitle_result, subtitle_style, output_width,
+                                    output_height, model, catalog, context,
                                     select=partial(select_subtitle_observations_supervised, runner, command,
                                                    artifact_root / 'subtitles'),
                                     check_cancel=lambda: self._check_cancel(cancel)), input_hash=selection_hash)
@@ -1573,7 +1598,9 @@ class PipelineManager:
                 plan = RenderPlan(
                     project["file_path"], str(output_path), tuple(timeline),
                     no_overwrite=isinstance(version,dict),
-                    width=int(options.get("render_width", 1920)), height=int(options.get("render_height", 1080)),
+                    width=output_width, height=output_height,
+                    vertical_mode=str(options.get('shorts_vertical_mode', 'auto')) if shorts else 'auto',
+                    facecam_region=options.get('shorts_facecam_region') if shorts else None,
                     video_codec=str(options.get("video_codec", "libx264")),
                     audio_codec=str(options.get("audio_codec", "aac")),
                     frame_rate=media.get('frame_rate') or None,

@@ -117,14 +117,20 @@ def subject_crop_filters(width, height, focus):
             f"scale={width}:{height}"]
 
 
-def zoom_filters(width, height, ratio, focus=None, motion='static', duration=None):
-    """Crop the output canvas by ``ratio`` around ``focus``; ``push_in`` grows to it over the cut."""
+def zoom_filters(width, height, ratio, focus=None, motion='static', frames=None, rate=None):
+    """Crop the output canvas by ``ratio`` around ``focus``.
+
+    ``push_in`` grows from 1 to ``ratio`` over ``frames`` output frames and must
+    run after the frame clock (constant ``rate``); it uses FFmpeg ``zoompan``,
+    whose window position is whole pixels.
+    """
     fx, fy = (focus['x'], focus['y']) if focus else (0.5, 0.5)
-    if motion == 'push_in' and duration and duration > 0:
-        grow = f"(1+{ratio - 1:.6g}*min(t/{duration:.6g}\\,1))"
-        return [f"scale=w='trunc({width}*{grow}/2)*2':h='trunc({height}*{grow}/2)*2':eval=frame",
-                f"crop={width}:{height}:x='{_clamped_offset(fx, 'out_w', 'in_w')}'"
-                f":y='{_clamped_offset(fy, 'out_h', 'in_h')}'"]
+    if motion == 'push_in' and frames and rate:
+        last = max(1, int(frames) - 1)
+        return [f"zoompan=z='1+{ratio - 1:.6g}*min(on/{last}\\,1)'"
+                f":x='max(0\\,min(iw-iw/zoom\\,{fx:.6g}*iw-iw/zoom/2))'"
+                f":y='max(0\\,min(ih-ih/zoom\\,{fy:.6g}*ih-ih/zoom/2))'"
+                f":d=1:s={width}x{height}:fps={rate}", 'setsar=1']
     zoom_w, zoom_h = int(width / ratio), int(height / ratio)
     if focus is None:
         return [f"crop={zoom_w}:{zoom_h}:(iw-ow)/2:(ih-oh)/2,scale={width}:{height}"]
