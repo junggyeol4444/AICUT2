@@ -9,7 +9,7 @@ from fractions import Fraction
 from .environment import find_tool
 from .playback_clock import verify_audio_clock
 from .timeline_clock import cut_frame_clock, learned_cue_clock, sampled_fade_frames
-from .visual_effects import (CROSS_TRANSITIONS, VERTICAL_MODES, VisualEffectError, atempo_chain, color_filter,
+from .visual_effects import (CROSS_TRANSITIONS, VERTICAL_MODES, VisualEffectError, color_filter, stretch_filter,
                              cross_transition_frames, output_span, playback_rate, subject_crop_filters,
                              transition_source_handles, validate_cross_transitions, validate_region,
                              validate_visual_effect, zoom_filters)
@@ -49,6 +49,10 @@ class RenderPlan:
     # cut has one and otherwise fills with a blurred copy of the whole picture.
     vertical_mode: str = 'auto'
     facecam_region: dict | None = None
+    # HDR (PQ/HLG) sources are tone-mapped to SDR BT.709 before any other picture filter.
+    hdr_tonemap: bool = False
+    # Retimed audio: 'rubberband' when the FFmpeg build has it (chosen in render()), else 'atempo'.
+    audio_stretch: str = 'atempo'
 
 
 @dataclass(frozen=True)
@@ -146,6 +150,11 @@ def _learned_cue_clock(cue, cuts, clock):
     except ValueError as error:raise RenderError(str(error)) from error
 
 
+# Linear light → BT.709 primaries → Hable curve → BT.709 transfer/matrix (needs FFmpeg zscale/zimg).
+HDR_TONEMAP = ('zscale=t=linear:npl=100', 'format=gbrpf32le', 'zscale=p=bt709',
+               'tonemap=tonemap=hable:desat=0', 'zscale=t=bt709:m=bt709:r=tv', 'format=yuv420p')
+
+
 def transition_layout(plan: RenderPlan):
     """Frame handles for cross transitions, or ``None`` when the plan has none."""
     if not plan.cross_transitions:
@@ -199,7 +208,7 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
             start, end = before_src, before_src + duration
         video_start, video_end = start - before_src, end + after_src
         rate = playback_rate(cut)
-        tempo = f",{atempo_chain(rate)}" if rate != 1 else ""
+        tempo = f",{stretch_filter(rate, plan.audio_stretch)}" if rate != 1 else ""
         # From here on ``duration`` is the played (output) length of this cut.
         duration = output_span(cut)
         fade = min(0.005, duration / 4)
@@ -210,6 +219,7 @@ def build_filter_graph(plan: RenderPlan, *, audio_only: bool = False, source_off
             f"trim=start={video_start:.6f}:end={video_end:.6f}" if layout else f"trim=start={start:.3f}:end={end:.3f}",
             "setpts=PTS-STARTPTS",
             *([f"setpts=PTS/{rate:.9g}"] if rate != 1 else []),
+            *(HDR_TONEMAP if plan.hdr_tonemap else []),
         ]
         effect = validate_visual_effect(cut.get("visual_effect"))
         focus = effect.get('focus')
@@ -667,6 +677,26 @@ def verify_rendered_media(plan, runner):
     return media
 
 
+_FILTER_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def has_filter(ffmpeg: str, name: str, runner: Callable = subprocess.run) -> bool:
+    """Whether this FFmpeg build provides a filter (cached per executable)."""
+    key = (str(ffmpeg), name)
+    if runner is subprocess.run and key in _FILTER_CACHE:
+        return _FILTER_CACHE[key]
+    try:
+        listing = runner([ffmpeg, '-hide_banner', '-filters'], capture_output=True, text=True,
+                         encoding='utf-8', errors='replace', timeout=30, check=False)
+        found = getattr(listing, 'returncode', 1) == 0 and any(
+            line.split()[1:2] == [name] for line in (getattr(listing, 'stdout', '') or '').splitlines() if line.strip())
+    except (OSError, subprocess.SubprocessError):
+        found = False
+    if runner is subprocess.run:
+        _FILTER_CACHE[key] = found
+    return found
+
+
 def render(
     plan: RenderPlan,
     runner: Callable = subprocess.run,
@@ -675,6 +705,8 @@ def render(
     ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise RenderError("ffmpeg가 설치되어 있지 않습니다.")
+    if any(playback_rate(cut) != 1 for cut in plan.cuts) and has_filter(ffmpeg, 'rubberband', runner):
+        plan = replace(plan, audio_stretch='rubberband')
     if plan.frame_rate is None or (plan.cross_transitions and plan.source_duration_sec is None):
         from .media import probe_media
         probed = probe_media(plan.input_path, runner=runner)

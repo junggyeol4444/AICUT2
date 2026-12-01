@@ -1432,6 +1432,16 @@ class PipelineManager:
             # Resume/action flags and planning settings do not change rendered pixels.
             render_hash = hashlib.sha256(('readable-subtitles-v23-output-inputs:' +
                 json.dumps(render_inputs, sort_keys=True)).encode()).hexdigest()
+            source_hdr = media.get('hdr')
+            if source_hdr is None and self._default_render:
+                # Projects analysed before HDR detection: read the colour tags again (ffprobe only).
+                try:
+                    source_hdr = bool(getattr(self.probe(project['file_path']), 'hdr', False))
+                except Exception:
+                    source_hdr = False
+            source_hdr = bool(source_hdr)
+            if source_hdr:
+                render_hash = hashlib.sha256((render_hash + ':hdr-tonemap-v1').encode()).hexdigest()
             saved, rejected = 0, 0
             for index, episode in enumerate(episodes):
                 episode_options=options
@@ -1625,6 +1635,7 @@ class PipelineManager:
                     monochrome_cuts=tuple(style_plan.get('monochrome_cuts',[])),
                     cross_transitions=tuple(style_plan.get('cross_transitions',[])),
                     source_duration_sec=float(media['duration_sec']) if media.get('duration_sec') else None,
+                    hdr_tonemap=source_hdr,
                 )
                 target = LoudnessTarget(
                     integrated_lufs=float(options.get("integrated_lufs", -14)),

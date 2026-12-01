@@ -124,8 +124,8 @@ class SpeedRenderSyncTest(unittest.TestCase):
             beep = active_spans(band_energy(audio, 1000))
             # Slowed 0.5x: the 0.1 s beep at source 1.0 s plays at output 2.0 s for 0.2 s.
             self.assertEqual(len(beep), 2, beep)
-            # Time-stretching (atempo and rubberband alike, measured) spreads an
-            # onset about 40 ms earlier at 0.5x; the end stays on time.
+            # Time-stretching spreads an onset earlier at 0.5x (measured on a
+            # burst: atempo about 38 ms, rubberband crisp about 13 ms); the end stays on time.
             self.assertAlmostEqual(beep[0][0], 2.0, delta=.05)
             self.assertAlmostEqual(beep[0][1], 2.2, delta=.03)
             self.assertAlmostEqual(beep[1][0], 5.0, delta=.04)

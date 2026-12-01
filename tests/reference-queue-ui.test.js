@@ -108,3 +108,19 @@ test('sound and transition measurement is sent only with explicit user threshold
   assert.doesNotMatch(html, /소리 설명 유사도 포함/);
   assert.match(html, /&lt;확정하지 않습니다>/);
 });
+
+import { referenceSearchPayload, referenceSearchResultsHtml } from '../src/reference-queue.js';
+
+test('reference search builds a checked payload and lists public statistics', () => {
+  assert.deepEqual(referenceSearchPayload({query:' 마크 ', count:'5', days:'30', order:'viewCount', duration:'long'}),
+    {query:'마크', order:'viewCount', video_duration:'long', max_results:5, published_within_days:30});
+  assert.throws(() => referenceSearchPayload({query:'', channel:''}), /검색어나 채널/);
+  assert.throws(() => referenceSearchPayload({query:'x', channel:'abc'}), /UC로 시작/);
+  assert.throws(() => referenceSearchPayload({query:'x', count:'30'}), /1~25/);
+  const html = referenceSearchResultsHtml([{url:'https://www.youtube.com/watch?v=aaaaaaaaaaa', title:'<b>제목</b>',
+    channel_title:'채널', view_count:1200, like_count:null, comment_count:3, duration_sec:65, published_at:'2026-11-01T00:00:00Z'}],
+    value => String(value).replace(/</g,'&lt;'));
+  assert.match(html, /조회수 1,200/);
+  assert.match(html, /좋아요 비공개/);
+  assert.match(html, /&lt;b>제목/);
+});

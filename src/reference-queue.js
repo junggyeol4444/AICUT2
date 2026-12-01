@@ -20,10 +20,52 @@ export function referenceQueuePanel() {
       <p>로컬 AI가 지정한 간격으로 화면을 살펴봅니다. 결과에서 근거 화면을 확인한 뒤 다음 영상 기획에 참고할 패턴을 선택하세요.</p>
       <button type="submit" class="accent-button">분석 대기열에 추가</button>
     </form>
+    <details data-reference-search><summary>주제·채널로 공개 영상 찾기</summary>
+      <p>연결한 YouTube 계정으로 공개 영상을 검색합니다. 검색 결과는 제안일 뿐이며, 고른 영상만 위 링크 칸에 넣은 뒤 직접 분석 대기열에 추가합니다. YouTube API에는 하루 사용량 제한이 있습니다.</p>
+      <label>검색어<input name="search_query" maxlength="200"></label>
+      <label>채널 ID (선택, UC로 시작)<input name="search_channel"></label>
+      <label>정렬<select name="search_order"><option value="relevance">관련도</option><option value="viewCount">조회수</option>
+        <option value="date">최신</option><option value="rating">평점</option></select></label>
+      <label>영상 길이<select name="search_duration"><option value="any">전체</option><option value="long">20분 초과</option>
+        <option value="medium">4~20분</option><option value="short">4분 미만</option></select></label>
+      <label>최근 며칠 안 (선택)<input name="search_days" type="number" min="1" max="3650" step="1"></label>
+      <label>가져올 영상 수 (1~25)<input name="search_count" type="number" min="1" max="25" step="1" value="10"></label>
+      <button type="button" data-reference-action="search">검색</button>
+      <div data-reference-results></div>
+      <button type="button" data-reference-action="use-results" hidden>선택한 영상 링크를 위 칸에 넣기</button>
+    </details>
     <h3>분석 대기열</h3><button type="button" data-reference-action="refresh">목록 새로고침</button>
     <p data-reference-message role="status"></p>
     <div data-reference-list></div><p data-reference-empty>목록을 불러오는 중입니다.</p>
   </section>`;
+}
+
+export function referenceSearchPayload(values) {
+  const query = String(values.query ?? '').trim(), channel = String(values.channel ?? '').trim();
+  if (!query && !channel) throw Error('검색어나 채널 ID 중 하나는 입력하세요.');
+  if (channel && !/^UC[0-9A-Za-z_-]{22}$/.test(channel)) throw Error('채널 ID는 UC로 시작하는 24자 ID로 입력하세요.');
+  const count = Number(values.count === '' || values.count === undefined ? 10 : values.count);
+  if (!Number.isInteger(count) || count < 1 || count > 25) throw Error('가져올 영상 수는 1~25개로 입력하세요.');
+  const payload = {query, order: values.order || 'relevance', video_duration: values.duration || 'any', max_results: count};
+  if (channel) payload.channel_id = channel;
+  if (String(values.days ?? '').trim() !== '') {
+    const days = Number(values.days);
+    if (!Number.isInteger(days) || days < 1 || days > 3650) throw Error('기간은 1~3650일로 입력하세요.');
+    payload.published_within_days = days;
+  }
+  return payload;
+}
+
+function formatCount(value) {
+  return value === null || value === undefined ? '비공개' : Number(value).toLocaleString('ko-KR');
+}
+
+export function referenceSearchResultsHtml(videos, escape) {
+  if (!videos.length) return '<p>조건에 맞는 공개 영상이 없습니다.</p>';
+  return `<ul>${videos.map(video => `<li><label><input type="checkbox" data-reference-result value="${escape(video.url)}">
+    <strong>${escape(video.title)}</strong> · ${escape(video.channel_title)}
+    · 조회수 ${formatCount(video.view_count)} · 좋아요 ${formatCount(video.like_count)} · 댓글 ${formatCount(video.comment_count)}
+    ${video.duration_sec ? `· ${formatLearningTime(video.duration_sec)}` : ''} · ${escape((video.published_at || '').slice(0, 10))}</label></li>`).join('')}</ul>`;
 }
 
 export function referenceSignalOptions(values = {}) {
@@ -240,6 +282,34 @@ export function bindReferenceQueue(root, api, escape, refreshKnowledge) {
     if (!button || busy) return;
     const action = button.dataset.referenceAction;
     if (action === 'refresh') { await refresh(); return; }
+    if (action === 'search') {
+      // The search fields sit outside the queue form.
+      const field = name => root.querySelector(`[name="${name}"]`)?.value ?? '';
+      const results = root.querySelector('[data-reference-results]');
+      const use = root.querySelector('[data-reference-action="use-results"]');
+      busy = true;
+      try {
+        const payload = referenceSearchPayload({query: field('search_query'), channel: field('search_channel'),
+          order: field('search_order'), duration: field('search_duration'), days: field('search_days'),
+          count: field('search_count')});
+        results.textContent = '검색하는 중입니다.';
+        const found = await api.searchReferences(payload);
+        results.innerHTML = referenceSearchResultsHtml(found.videos, escape);
+        use.hidden = !found.videos.length;
+        message.textContent = `공개 영상 ${found.videos.length}개를 찾았습니다.`;
+      } catch (error) { results.replaceChildren(); use.hidden = true; message.textContent = error.message; }
+      finally { busy = false; }
+      return;
+    }
+    if (action === 'use-results') {
+      const chosen = [...root.querySelectorAll('[data-reference-result]:checked')].map(input => input.value);
+      if (!chosen.length) { message.textContent = '넣을 영상을 선택하세요.'; return; }
+      const urls = form.elements.namedItem('urls');
+      const existing = urls.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      urls.value = [...existing, ...chosen.filter(url => !existing.includes(url))].join('\n');
+      message.textContent = `영상 ${chosen.length}개를 링크 칸에 넣었습니다. 화면 확인 간격을 정한 뒤 대기열에 추가하세요.`;
+      return;
+    }
     const id = button.closest('[data-reference-job]').dataset.referenceJob;
     const entry = entries.get(id);
     if (action === 'detail') { await toggleDetail(entry,id); return; }

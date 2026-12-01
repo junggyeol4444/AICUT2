@@ -115,6 +115,7 @@ export const api = {
   referenceJobs: () => request('/reference-queue'),
   referenceJob: id => request(`/reference-queue/${encodeURIComponent(id)}`),
   enqueueReferences: payload => request('/reference-queue', {method:'POST', body:JSON.stringify(payload)}),
+  searchReferences: payload => request('/reference-search', {method:'POST', body:JSON.stringify(payload)}),
   approveReference: (id, patternIds) => request(`/reference-queue/${encodeURIComponent(id)}/approve`, {
     method:'POST', body:JSON.stringify({pattern_ids:patternIds})}),
   discardReference: id => request(`/reference-queue/${encodeURIComponent(id)}/discard`, {method:'POST',body:'{}'}),

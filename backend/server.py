@@ -428,6 +428,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          limit=payload.get('limit', 10)))
                 except FontIdentificationError as error:
                     raise ValueError(str(error)) from None
+            elif path == '/api/reference-search':
+                from .reference_discovery import YouTubeReferenceSearch
+                from .upload import UploadError
+
+                def token():
+                    if not getattr(self.runtime, 'youtube_oauth', None):
+                        raise ValueError('설정에서 YouTube 앱 정보를 저장하고 계정을 먼저 연결하세요.')
+                    try:
+                        return self.runtime.youtube_oauth.access_token()
+                    except UploadError as error:
+                        raise ValueError(f'{error} 설정에서 YouTube 계정을 먼저 연결하세요.') from None
+                self.json(YouTubeReferenceSearch(token).search(payload))
             elif path == '/api/reference-queue':
                 self.json(self.runtime.reference_queue.enqueue(payload.get('urls'), payload.get('sample_interval_sec'),
                                                               payload.get('signal_options')),

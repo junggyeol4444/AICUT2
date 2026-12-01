@@ -82,11 +82,18 @@ class MediaInfo:
     video_codec: str
     audio_tracks: int
     audio_codecs: tuple[str, ...]
+    color_transfer: str = ''
+    color_primaries: str = ''
+    # PQ (HDR10) or HLG transfer: needs tone mapping for an SDR (BT.709) output.
+    hdr: bool = False
 
     def to_dict(self) -> dict:
         value = asdict(self)
         value["audio_codecs"] = list(self.audio_codecs)
         return value
+
+
+HDR_TRANSFERS = ('smpte2084', 'arib-std-b67')
 
 
 def _rate(value: str | None) -> float:
@@ -118,6 +125,8 @@ def probe_media(path: str | Path, runner: Callable = subprocess.run) -> MediaInf
             width=int(video.get("width", 0)), height=int(video.get("height", 0)),
             frame_rate=_rate(video.get("avg_frame_rate")), video_codec=video.get("codec_name", "unknown"),
             audio_tracks=len(audio), audio_codecs=tuple(stream.get("codec_name", "unknown") for stream in audio),
+            color_transfer=str(video.get('color_transfer') or ''), color_primaries=str(video.get('color_primaries') or ''),
+            hdr=str(video.get('color_transfer') or '') in HDR_TRANSFERS,
         )
     except (KeyError, StopIteration, TypeError, ValueError, json.JSONDecodeError) as error:
         raise MediaProbeError(f"ffprobe 결과가 올바르지 않습니다: {error}") from error
