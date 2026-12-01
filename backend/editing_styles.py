@@ -66,6 +66,16 @@ def validate_style(value, *, verify_bgm=False):
     from .visual_effects import (VisualEffectError, validate_color_grade, validate_cross_transition_setting,
                                  validate_overlay)
     try:
+        if settings.get('subtitle_emphasis') is not None:
+            emphasis = settings['subtitle_emphasis']
+            import re as _re
+            if (not isinstance(emphasis, dict) or set(emphasis) - {'color', 'scale_percent'}
+                    or not isinstance(emphasis.get('color'), str) or not _re.fullmatch(r'#[0-9A-Fa-f]{6}', emphasis['color'])
+                    or type(emphasis.get('scale_percent', 100)) not in (int, float)
+                    or not 100 <= emphasis.get('scale_percent', 100) <= 200):
+                raise ValueError('자막 강조는 #RRGGBB 색과 100~200% 크기로 지정하세요.')
+            settings = {**settings, 'subtitle_emphasis': {'color': emphasis['color'].upper(),
+                                                          'scale_percent': float(emphasis.get('scale_percent', 100))}}
         if settings.get('cross_transition') is not None:
             settings = {**settings, 'cross_transition': validate_cross_transition_setting(settings['cross_transition'])}
         if settings.get('color_grade') is not None:

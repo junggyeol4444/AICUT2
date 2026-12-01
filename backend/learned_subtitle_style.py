@@ -331,7 +331,8 @@ def caption_review_rows(prepared, choices, catalog):
     return rows
 
 
-def apply_subtitle_observations(prepared, default_style, width, height, model, catalog, context, *, select, check_cancel):
+def apply_subtitle_observations(prepared, default_style, width, height, model, catalog, context, *, select, check_cancel,
+                                emphasis=None):
     cues = _aligned_cues(prepared)
     phrases = subtitle_phrase_input(cues)
     for phrase in phrases:
@@ -345,7 +346,7 @@ def apply_subtitle_observations(prepared, default_style, width, height, model, c
     try:
         write_ass_subtitles(cues, default_style, temporary, prepared['duration_sec'], width, height,
                             learned_style_plan=plan, reviewed_subtitle_observations=catalog,
-                            style_profile_is_confirmed=False)
+                            style_profile_is_confirmed=False, emphasis=emphasis)
         digest = hashlib.sha256(temporary.read_bytes()).hexdigest()
         check_cancel()
         os.replace(temporary, output)

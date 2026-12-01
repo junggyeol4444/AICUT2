@@ -13,11 +13,13 @@ if __package__:
     from .speech_correspondence import matched_source_span
     from .paired_fades import measure_fade_windows, probe_window
     from .paired_cross_transitions import measure_cross_transitions
+    from .paired_framing import measure_speech_rate, measure_zoom
 else:
     from visual_alignment import rank_source, sample_source
     from speech_correspondence import matched_source_span
     from paired_fades import measure_fade_windows, probe_window
     from paired_cross_transitions import measure_cross_transitions
+    from paired_framing import measure_speech_rate, measure_zoom
 
 
 def run(command):
@@ -511,8 +513,11 @@ def analyze(args):
     records.extend(fades)
     crosses, cross_coverage = measure_cross_transitions(request)
     records.extend(crosses)
+    zooms, zoom_coverage = measure_zoom(request)
+    records.extend(zooms)
+    records.extend(measure_speech_rate(request))
     visual_coverage={'duration_sec':duration,'visual_interval_sec':interval, 'paired_fades':fade_coverage,
-                     'paired_cross_transitions':cross_coverage}
+                     'paired_cross_transitions':cross_coverage, 'paired_zoom':zoom_coverage}
     fade_limitations = []
     if fade_coverage['unreadable_windows']:
         fade_limitations.append('일부 전환 후보에서 두 영상의 표시 프레임을 읽을 수 없어 측정을 생략했습니다.')

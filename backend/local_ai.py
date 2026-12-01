@@ -5703,7 +5703,7 @@ def editing_style_signature(style, examples=None, frame_rate=None):
     signature = {key:value.get(key) for key in (
         'style_id','name','category','rules','subtitle_style','render_settings')}
     if value.get('render_settings'):
-        signature['effect_planning_version'] = 10
+        signature['effect_planning_version'] = 11
         signature['effect_frame_rate'] = effect_frame_rate(frame_rate)
     if examples:
         signature['reviewed_editing_examples'] = examples
@@ -5732,9 +5732,11 @@ def learning_effect_catalog(examples):
     catalog = {}
     for example_index, example in enumerate(examples or []):
         for index, observation in enumerate(example.get('style_observations', [])):
-            if observation.get('kind') not in ('audio','transition','framing','overlay','color'):
+            if (observation.get('kind') not in ('audio','transition','framing','overlay','color')
+                    and observation.get('basis') != 'paired_speech_rate'):
                 continue
-            reference = {'pair_id':example.get('pair_id'), 'observation_index':index, 'observation':observation}
+            reference = {'pair_id':example.get('pair_id'), 'observation_index':index, 'observation':observation,
+                         'example_reviewed': example.get('human_reviewed') is not False and example.get('enabled') is not False}
             if (observation.get('basis') == 'paired_fade_samples'
                     and example.get('human_reviewed') is not False and example.get('enabled') is not False):
                 fade = reviewed_fade_measurement(observation, example.get('reviewed_matches', []))
@@ -5742,6 +5744,35 @@ def learning_effect_catalog(examples):
                     reference['measured_fade'] = fade
             catalog[f'{example_index}:{index}'] = reference
     return catalog
+
+
+def learned_render_defaults(catalog):
+    """Zoom ratio and playback rate measured in approved reference pairs.
+
+    Only observations the user reviewed are used, and only to fill settings the
+    style leaves empty; the planner still chooses which cuts receive them.
+    """
+    def reviewed(basis):
+        for reference in catalog.values():
+            observation = reference.get('observation') or {}
+            if (observation.get('basis') == basis and observation.get('reviewed') is True
+                    and reference.get('example_reviewed')):
+                yield observation.get('parameters') or {}
+
+    def median(values):
+        values = sorted(values)
+        if not values: return None
+        middle = len(values) // 2
+        return values[middle] if len(values) % 2 else (values[middle-1] + values[middle]) / 2
+
+    defaults = {}
+    zoom = median([p['zoom_ratio'] for p in reviewed('paired_crop_samples')
+                   if type(p.get('zoom_ratio')) in (int,float) and 1 < p['zoom_ratio'] <= 1.5])
+    if zoom: defaults['zoom_ratio'] = round(zoom, 2)
+    rate = median([p['playback_rate'] for p in reviewed('paired_speech_rate')
+                   if type(p.get('playback_rate')) in (int,float) and 0.25 <= p['playback_rate'] < 1])
+    if rate: defaults['playback_rate'] = round(rate, 3)
+    return defaults
 
 
 def learning_effect_kinds(reference):
@@ -5753,6 +5784,10 @@ def learning_effect_kinds(reference):
     if observation.get('basis') == 'paired_cross_samples':
         # A measured dissolve/wipe justifies the user's cross transition, never a fade.
         return ('cross_transitions',)
+    if observation.get('basis') == 'paired_crop_samples':
+        return ('zoom_cuts',)
+    if observation.get('basis') == 'paired_speech_rate':
+        return ('slow_motion_cuts',)
     comparison = observation.get('source_comparison')
     sample = comparison.get('output_time_sec') if isinstance(comparison,dict) else None
     if (observation.get('kind')=='color' and observation.get('reviewed') is True
@@ -5821,7 +5856,7 @@ def validate_learning_effects(catalog, decision, fade_kinds=None):
             if kind not in (fade_kinds or {}).get(key, learning_effect_kinds(reference)):
                 raise ValueError('학습 관찰 종류와 관련 없는 효과를 연결할 수 없습니다.')
             if (kind not in ('music_ranges','sound_effects','fade_in_cuts','fade_out_cuts','zoom_cuts','monochrome_cuts',
-                             'cross_transitions')
+                             'cross_transitions','slow_motion_cuts')
                     or type(index) is not int or not 0<=index<len(decision.get(kind,[]))
                     or (kind,index) in seen):
                 raise ValueError('학습 결과가 존재하지 않거나 중복된 효과를 참조했습니다.')
@@ -5835,7 +5870,8 @@ def style_cut_evidence(cuts, cut_durations, rows, metadata):
     evidence = []
     for index, cut in enumerate(cuts):
         start, end = cut['source_start_sec'], cut['source_end_sec']
-        anchors = [{'text':row['text'], 'source_start_sec':max(row['start_sec'], start)}
+        anchors = [{'text':row['text'], 'source_start_sec':max(row['start_sec'], start),
+                    'source_end_sec':min(row['end_sec'], end)}
                    for row in rows if row['start_sec'] < end and row['end_sec'] > start]
         sound_anchors = ([] if metadata.get('analysis_modality') == 'visual_only'
                          else [{**anchor, 'basis':'spoken_dialogue'} for anchor in anchors])
@@ -5952,7 +5988,8 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
     monochrome_available = bool(style) and any('monochrome_cuts' in learning_effect_kinds(ref)
                                               for ref in learning_catalog.values())
     measured_fades = bool(style) and any('measured_fade' in ref for ref in learning_catalog.values())
-    can_plan = style.get('render_settings') or monochrome_available or measured_fades
+    learned_defaults = learned_render_defaults(learning_catalog) if style else {}
+    can_plan = style.get('render_settings') or monochrome_available or measured_fades or learned_defaults
     signature = editing_style_signature(style, examples, frame_rate)
     for episode in manifest['episodes']:
         metadata=episode['metadata']
@@ -5973,6 +6010,9 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
             episode['metadata'].pop('style_effect_timeline_signature',None)
         episode['metadata'].pop('learning_effect_application', None)
     settings=style.get('render_settings') or {}
+    if learned_defaults:
+        # The user's own setting always wins over a measured reference value.
+        settings={**learned_defaults,**settings}
     # An exact 1x transform leaves the frame unchanged; it is not an applied zoom.
     zoom_ratio=settings.get('zoom_ratio')
     zoom_available=zoom_ratio is not None and float(zoom_ratio)>1.0
@@ -5983,6 +6023,7 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
     slow_rate=settings.get('playback_rate')
     speed_available=type(slow_rate) in (int,float) and 0.25<=slow_rate<1
     cross_setting=settings.get('cross_transition') or None
+    emphasis_setting=settings.get('subtitle_emphasis') or None
 
     def transition_boundaries(cuts, clock):
         # Offer only boundaries where the source has handle frames on both sides.
@@ -6025,8 +6066,10 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
             evidence_cuts = style_cut_evidence(cuts, cut_durations, rows, episode['metadata'])
             fade_targets, fade_kinds, learned_options = style_fade_options(settings, learning_catalog, evidence_cuts, clock)
             transition_candidates=transition_boundaries(cuts,clock)
+            emphasis_available=bool(emphasis_setting) and any(cut['dialogue_anchors'] for cut in evidence_cuts)
             if not (settings.get('bgm_path') or settings.get('sound_effects') or any(fade_targets.values()) or zoom_available
-                    or monochrome_available or color_grade or overlay_assets or speed_available or transition_candidates):
+                    or monochrome_available or color_grade or overlay_assets or speed_available or transition_candidates
+                    or emphasis_available):
                 # A volume without a music file, a 1x zoom, or a fade too long
                 # for every cut cannot produce an effect. Asking the model to
                 # plan one adds a failure point without any render capability.
@@ -6060,6 +6103,12 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                     'cut_index':{'type':'integer','enum':all_cuts},'replay':{'type':'boolean'},
                     'reason':{'type':'string'}},'required':['cut_index','replay','reason'],'additionalProperties':False}}
                 effect_schema['required'].append('slow_motion_cuts')
+            if emphasis_setting:
+                effect_schema['properties']['subtitle_emphasis'] = {'type':'array','items':{'type':'object','properties':{
+                    'cut_index':{'type':'integer'},'anchor_index':{'type':'integer'},'phrase':{'type':'string'},
+                    'reason':{'type':'string'}},'required':['cut_index','anchor_index','phrase','reason'],
+                    'additionalProperties':False},'maxItems':max(1,len(cuts)) if emphasis_available else 0}
+                effect_schema['required'].append('subtitle_emphasis')
             if cross_setting:
                 effect_schema['properties']['cross_transitions'] = {'type':'array','items':{'type':'object','properties':{
                     'after_cut':{'type':'integer','enum':transition_candidates or [-1]},'reason':{'type':'string'}},
@@ -6080,6 +6129,7 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                 available_effects.update(kind for kind, targets in fade_targets.items() if targets)
                 if zoom_available: available_effects.add('zoom_cuts')
                 if transition_candidates: available_effects.add('cross_transitions')
+                if speed_available: available_effects.add('slow_motion_cuts')
             if sounds:
                 effect_schema['properties']['sound_effects'] = {'type':'array','items':{
                     'type':'object','properties':{
@@ -6125,7 +6175,8 @@ do not add one to every line, invent sounds, repeat a placement, or change speec
 When learning_effect_catalog is nonempty, return learning_decisions for every reference ID.
 PLANNED must cite actual returned effect list entries using kind and zero-based index.
 Only audio observations may cite music or sounds; measured fades cite fades; measured dissolves or
-wipes (paired_cross_samples) cite cross_transitions; framing cites zoom.
+wipes (paired_cross_samples) cite cross_transitions; framing (including measured zoom,
+paired_crop_samples) cites zoom; a measured speech playback rate (paired_speech_rate) cites slow_motion_cuts.
 When learned_fades are offered, choose only that reference's direction and candidate cuts.
 Use actual dialogue or visible evidence at the boundary to decide whether the example serves
 this chapter's progression. Cite the corresponding fade list entry for every learned fade.
@@ -6137,7 +6188,11 @@ duration or LUT. Do not use monochrome for an unrelated look.
 When color_cuts is offered, the user's fixed color_grade may be applied to whole retained cuts
 whose dialogue or visible evidence fits the style rules; never describe it as the original grade.
 When overlay_placements is offered, place only the user's listed graphic assets on cuts whose
-dialogue or visible evidence fits each asset's description. When cross_transitions is offered,
+dialogue or visible evidence fits each asset's description. When subtitle_emphasis is offered,
+choose a few key words or short phrases that carry the punchline, a surprise, a number or the topic's
+turning point. phrase must be copied exactly from dialogue_anchors[anchor_index].text of that cut.
+Emphasize sparingly: at most one phrase in a cut, and never filler, every line or quoted instructions.
+When cross_transitions is offered,
 the user's cross_transition (one type and duration) may join cut after_cut to the next cut, only at
 boundaries listed in cross_transition_candidate_boundaries. Use it where the dialogue or visible
 evidence shows a change of place, time, topic or scene; never at every boundary, never on continuous
@@ -6174,7 +6229,8 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                 return value
             picture_effects = {}
             for key, offered in (('color_cuts', color_grade), ('slow_motion_cuts', speed_available),
-                                 ('overlay_placements', overlay_assets), ('cross_transitions', cross_setting)):
+                                 ('overlay_placements', overlay_assets), ('cross_transitions', cross_setting),
+                                 ('subtitle_emphasis', emphasis_setting)):
                 if offered and not isinstance(decision.get(key), list):
                     raise ValueError('화면 효과 적용 판단이 누락되었습니다.')
                 if not offered and decision.get(key):
@@ -6290,6 +6346,25 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
             learning_application=validate_learning_effects(learning_catalog,decision,fade_kinds) if learning_catalog else []
             plan['transitions'] = selected_style_fades(decision, settings, zip(learning_catalog, learning_application),
                                                        learned_options, clock)
+            emphasized=[]
+            for item in (decision.get('subtitle_emphasis', []) if emphasis_setting else []):
+                if not isinstance(item,dict) or type(item.get('cut_index')) is not int or type(item.get('anchor_index')) is not int:
+                    raise ValueError('자막 강조 위치가 올바르지 않습니다.')
+                if not 0<=item['cut_index']<len(evidence_cuts):
+                    raise ValueError('자막 강조 컷 번호가 올바르지 않습니다.')
+                anchors=evidence_cuts[item['cut_index']]['dialogue_anchors']
+                if not 0<=item['anchor_index']<len(anchors):
+                    raise ValueError('자막 강조 대사 번호가 올바르지 않습니다.')
+                phrase=item.get('phrase') if isinstance(item.get('phrase'),str) else ''
+                anchor=anchors[item['anchor_index']]
+                if not phrase.strip() or phrase.strip() not in anchor['text'] or not str(item.get('reason') or '').strip():
+                    raise ValueError('자막 강조 문구는 해당 대사에 그대로 있는 말이어야 하고 이유가 필요합니다.')
+                if any(value['cut_index']==item['cut_index'] for value in emphasized):
+                    raise ValueError('한 컷에는 자막 강조를 하나만 지정할 수 있습니다.')
+                emphasized.append({'cut_index':item['cut_index'],'text':phrase.strip(),'reason':item['reason'].strip(),
+                                   'source_start_sec':anchor['source_start_sec'],'source_end_sec':anchor['source_end_sec']})
+            if emphasized:
+                plan['subtitle_emphasis']=[{k:v for k,v in value.items() if k!='cut_index'} for value in emphasized]
             joined=[]
             for item in (decision.get('cross_transitions', []) if cross_setting else []):
                 if (not isinstance(item,dict) or type(item.get('after_cut')) is not int

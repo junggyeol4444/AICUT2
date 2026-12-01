@@ -22,7 +22,7 @@ async function main() {
     '--add-data', `${path.resolve('backend/mixed_sound_grounding.py')}:backend`,
     '--add-data', `${path.resolve('backend/speech_correspondence.py')}:backend`,
     '--add-data', `${path.resolve('backend/learning_provenance.py')}:backend`,
-    '--add-data', `${path.resolve('backend/paired_fades.py')}:backend`, '--add-data', `${path.resolve('backend/paired_cross_transitions.py')}:backend`,
+    '--add-data', `${path.resolve('backend/paired_fades.py')}:backend`, '--add-data', `${path.resolve('backend/paired_cross_transitions.py')}:backend`, '--add-data', `${path.resolve('backend/paired_framing.py')}:backend`,
     '--add-data', `${path.resolve('backend/learned_dialogue_reprise.py')}:backend`,
     '--add-data', `${path.resolve('backend/alignment_worker.py')}:backend`, '--add-data', `${path.resolve('backend/episode_edit_worker.py')}:backend`, '--add-data', `${path.resolve('backend/ctc_alignment.py')}:backend`, '--collect-data', 'tzdata', 'scripts/sidecar_entry.py'],
     { env, stdio: 'inherit', windowsHide: true });

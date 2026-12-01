@@ -420,13 +420,70 @@ def _phrase_fade(start, end, phrase_start, phrase_end, fade_in_ms, fade_out_ms):
     return r'{\fade('+f'{alpha(first)},{middle},{alpha(last)},0,{in_end},{out_begin},{length}' + ')}'
 
 
+def validate_emphasis(emphasis):
+    """Emphasis colour/size chosen by the user and the phrases the planner picked."""
+    import re
+    if emphasis is None:
+        return None
+    if not isinstance(emphasis, dict) or set(emphasis) - {'color', 'scale_percent', 'items'}:
+        raise SubtitleError('자막 강조 설정이 올바르지 않습니다.')
+    color = emphasis.get('color')
+    if not isinstance(color, str) or not re.fullmatch(r'#[0-9A-Fa-f]{6}', color):
+        raise SubtitleError('자막 강조 색은 #RRGGBB 형식이어야 합니다.')
+    scale = emphasis.get('scale_percent', 100)
+    if type(scale) not in (int, float) or not math.isfinite(scale) or not 100 <= scale <= 200:
+        raise SubtitleError('자막 강조 크기는 100~200%여야 합니다.')
+    items = []
+    for item in emphasis.get('items', []):
+        if (not isinstance(item, dict) or not isinstance(item.get('text'), str) or not item['text'].strip()
+                or any(type(item.get(key)) not in (int, float) or not math.isfinite(item[key])
+                       for key in ('source_start_sec', 'source_end_sec'))
+                or item['source_end_sec'] < item['source_start_sec']):
+            raise SubtitleError('자막 강조 구간이 올바르지 않습니다.')
+        items.append({'text': item['text'].strip(), 'source_start_sec': float(item['source_start_sec']),
+                      'source_end_sec': float(item['source_end_sec'])})
+    return {'color': color, 'scale_percent': float(scale), 'items': items}
+
+
+def _ass_inline_color(value):
+    """'#RRGGBB' or '&HAABBGGRR' → inline '&HBBGGRR&'."""
+    if value.startswith('#'):
+        return f'&H{value[5:7]}{value[3:5]}{value[1:3]}&'.upper()
+    return f'&H{value[-6:]}&'.upper()
+
+
+def emphasized_layout(layout, visible_length, phrases, color, scale, restore_color, *, use_scale=True):
+    """Return the line text with emphasis tags; characters after ``visible_length`` stay hidden."""
+    marks = [False] * len(layout)
+    for phrase in phrases:
+        start = layout.find(phrase)
+        while start >= 0:
+            for index in range(start, start + len(phrase)):
+                marks[index] = True
+            start = layout.find(phrase, start + len(phrase))
+    on = r'{\1c' + color + (r'\fscx' + f'{scale:g}' + r'\fscy' + f'{scale:g}' if use_scale and scale != 100 else '') + '}'
+    off = r'{\1c' + restore_color + (r'\fscx100\fscy100' if use_scale and scale != 100 else '') + '}'
+    pieces, active = [], False
+    for index, char in enumerate(layout):
+        if index == visible_length:
+            pieces.append(r'{\alpha&HFF&}')
+        if marks[index] != active:
+            pieces.append(on if marks[index] else off)
+            active = marks[index]
+        pieces.append(char)
+    if active:
+        pieces.append(off)
+    return ''.join(pieces)
+
+
 def write_ass_subtitles(
     cues: list[dict], style_profile: dict, output_path: str | Path, duration_sec: float,
     width: int = 1920, height: int = 1080, *, learned_style_plan=None,
-    reviewed_subtitle_observations=None, style_profile_is_confirmed=True,
+    reviewed_subtitle_observations=None, style_profile_is_confirmed=True, emphasis=None,
 ) -> str:
     """Create an ASS file from output-timeline cues and a measured channel style profile."""
     style = AssStyle.from_dict(scale_subtitle_style(style_profile, width, height))
+    emphasis = validate_emphasis(emphasis)
     if style.position_x is not None and (style.position_x > width or style.position_y > height):
         raise SubtitleError('자막 위치가 출력 화면 범위를 벗어났습니다.')
     if not math.isfinite(float(duration_sec)) or float(duration_sec) <= 0:
@@ -487,7 +544,17 @@ def write_ass_subtitles(
         if not text:
             raise SubtitleError("빈 자막 큐는 저장할 수 없습니다.")
         layout = str(cue.get('layout_text', cue['text'])).strip().replace("\n", r"\N")
-        if layout.startswith(text) and len(layout) > len(text):
+        phrases = []
+        if emphasis and 'source_start_sec' in cue:
+            # Only phrases the planner picked from this cue's own source moment.
+            phrases = [item['text'] for item in emphasis['items']
+                       if item['source_start_sec'] < float(cue['source_end_sec'])
+                       and item['source_end_sec'] > float(cue['source_start_sec'])]
+        if phrases and layout.startswith(text):
+            text = emphasized_layout(layout, len(text), phrases, _ass_inline_color(emphasis['color']),
+                                     emphasis['scale_percent'], _ass_inline_color(cue_style.primary_color),
+                                     use_scale=cue_style.animation != 'pop')
+        elif layout.startswith(text) and len(layout) > len(text):
             text += r'{\alpha&HFF&}' + layout[len(text):]
         # A growing phrase is one continuous display. Rounding the old word's
         # end down and the next onset up inserts a blank 10ms interval. Retain

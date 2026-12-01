@@ -1491,6 +1491,10 @@ class PipelineManager:
                 if episode.get('metadata',{}).get('analysis_modality')=='visual_only' and not transcript:
                     subtitle_style=None  # Never turn frame descriptions into invented spoken subtitles.
                 automatic_style = automatic_style and bool(subtitle_style)
+                emphasis_style = ((run_style or {}).get('render_settings') or {}).get('subtitle_emphasis')
+                emphasis_items = (episode.get('metadata', {}).get('style_edit_plan') or {}).get('subtitle_emphasis') or []
+                emphasis = ({**emphasis_style, 'items': emphasis_items}
+                            if emphasis_style and emphasis_items and subtitle_style else None)
                 episode_hash = hashlib.sha256((render_hash + json.dumps({
                     'timeline': timeline, 'transcript': transcript,
                     'subtitle_style': subtitle_style,
@@ -1504,6 +1508,8 @@ class PipelineManager:
                     **({'subject_focus': framing_signature} if framing_signature else {}),
                 }, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 subtitle_hash = episode_hash
+                emphasis_signature = (':subtitle-emphasis:' + json.dumps(emphasis, sort_keys=True, ensure_ascii=False)
+                                      if emphasis else '')
                 if automatic_style:
                     # Output destination, audio mix and visual effects do not alter speech or its clock.
                     timing_cuts = [{key: cut.get(key) for key in ('cut_id', 'sequence_order', 'source_start_sec',
@@ -1515,6 +1521,8 @@ class PipelineManager:
                                                        'stt_track_index', 'language')],
                         *([[output_width, output_height]] if shorts else []),
                     ], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                if emphasis:
+                    subtitle_hash = hashlib.sha256((subtitle_hash + emphasis_signature).encode()).hexdigest()
                 output_path = render_root / f"{episode_id}.mp4"
                 style_plan = episode.get('metadata', {}).get('style_edit_plan') or {}
                 style_audio_cues = (style_plan.get('music_cues', []) + style_plan.get('sound_effect_cues', []))
@@ -1553,7 +1561,7 @@ class PipelineManager:
                                 artifact_root / "subtitles" / f"{episode_id}.ass",
                                 output_width, output_height,
                                 source=project['file_path'], alignment=alignment, runner=runner,
-                                save_output_cues=save_output_cues,
+                                save_output_cues=save_output_cues, emphasis=emphasis,
                                 frame_rate=media.get('frame_rate') or None,
                                 recognition={'executable': options.get('stt_executable'),
                                              'source_track_index': options.get('stt_track_index'),
@@ -1575,13 +1583,14 @@ class PipelineManager:
                             if model and catalog and subtitle_result['cue_count']:
                                 identity = get_local_model_digest(model) or uuid.uuid4().hex
                             selection_hash = hashlib.sha256(json.dumps([
-                                'visible-caption-selection-v3', subtitle_hash, subtitle_result['output_cues_sha256'],
+                                'visible-caption-selection-v3', subtitle_hash + emphasis_signature,
+                                subtitle_result['output_cues_sha256'],
                                 catalog, context, model, identity,
                             ], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
                             selected = self._step(project_id, f'SUBTITLE_STYLE_{episode_id}', 'RENDERING', 97, 97,
                                 cancel, True, completed, lambda: apply_subtitle_observations(
                                     subtitle_result, subtitle_style, output_width,
-                                    output_height, model, catalog, context,
+                                    output_height, model, catalog, context, emphasis=emphasis,
                                     select=partial(select_subtitle_observations_supervised, runner, command,
                                                    artifact_root / 'subtitles'),
                                     check_cancel=lambda: self._check_cancel(cancel)), input_hash=selection_hash)
@@ -1863,7 +1872,7 @@ class PipelineManager:
         )
 
     @staticmethod
-    def _generate_subtitles(cuts, transcript, style, output_path, width, height, *, source=None, alignment=None, runner=None, recognition=None, frame_rate=None, save_output_cues=False) -> dict[str, Any]:
+    def _generate_subtitles(cuts, transcript, style, output_path, width, height, *, source=None, alignment=None, runner=None, recognition=None, frame_rate=None, save_output_cues=False, emphasis=None) -> dict[str, Any]:
         progress_path = Path(output_path).with_suffix('.progress.json')
         progress_path.parent.mkdir(parents=True, exist_ok=True)
         # A retry must never display the previous run's completed alignment.
@@ -1906,7 +1915,7 @@ class PipelineManager:
         report_progress('출력 영상용 자막 파일 생성')
         cues, duration = build_output_cues(cuts, transcript, frame_rate=frame_rate,
             max_phrase_characters=style.get('max_phrase_characters',24))
-        path = write_ass_subtitles(cues, style, output_path, duration, width=width, height=height)
+        path = write_ass_subtitles(cues, style, output_path, duration, width=width, height=height, emphasis=emphasis)
         prepared = {}
         if save_output_cues:
             cue_path = Path(output_path).with_suffix('.cues.json')
