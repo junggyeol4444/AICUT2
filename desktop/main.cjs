@@ -82,7 +82,11 @@ async function startSidecar(localAI) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const processChild = child;
-  processChild.stderr.on('data', chunk => appendFileSync(path.join(paths.logs, 'sidecar.log'), chunk));
+  let stderrTail = '';
+  processChild.stderr.on('data', chunk => {
+    appendFileSync(path.join(paths.logs, 'sidecar.log'), chunk);
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-4000);
+  });
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       processChild.kill();
@@ -90,7 +94,9 @@ async function startSidecar(localAI) {
     }, 30000);
     const fail = error => { clearTimeout(timer); reject(error); };
     processChild.once('error', fail);
-    processChild.once('exit', code => fail(new Error(`Python runtime exited (${code})`)));
+    // Show the runtime's own last error line (for example a database upgrade that was rolled back).
+    const reason = () => stderrTail.trim().split(/\r?\n/).pop()?.replace(/^[\w.]+Error: /, '') || '';
+    processChild.once('exit', code => fail(new Error(`Python runtime exited (${code})${reason() ? `\n${reason()}` : ''}`)));
     const lines = readline.createInterface({ input: processChild.stdout });
     lines.on('line', line => {
       try {

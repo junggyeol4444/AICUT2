@@ -145,6 +145,18 @@ def _remap_composed_evidence_conflicts(connection, manifest, *, include_episodes
     return rewrite(result)
 
 
+# Stored in SQLite ``PRAGMA user_version``. Version 1 is the schema in
+# schema.sql plus the column additions in ``_apply_schema``; databases made
+# before versioning report 0. Raise this and add an entry to ``MIGRATIONS``
+# for each later change.
+SCHEMA_VERSION = 1
+MIGRATIONS: dict[int, Any] = {}
+
+
+class DatabaseVersionError(RuntimeError):
+    pass
+
+
 class Database:
     connection_timeout_sec = 30
 
@@ -163,8 +175,11 @@ class Database:
             connection.execute('DELETE FROM projects WHERE project_id=?', (project_id,))
         return {'deleted': True, 'project_id': project_id, 'media_preserved': True}
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, upgrade_backup_directory: str | Path | None = None):
         self.path = str(path)
+        self.upgrade_backup_directory = (Path(upgrade_backup_directory) if upgrade_backup_directory
+                                         else Path(self.path).expanduser().resolve().parent / 'backups')
+        self.upgrade_backup: str | None = None
         self.project_locks = ProjectRunLocks(path)
         self.upload_locks = ProjectRunLocks(path, group='upload')
         self.initialize()
@@ -184,41 +199,81 @@ class Database:
         finally:
             connection.close()
 
-    def initialize(self) -> None:
-        with self.connect() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
-            if 'evidence_basis' not in {r['name'] for r in connection.execute('PRAGMA table_info(events)')}:
-                connection.execute('ALTER TABLE events ADD COLUMN evidence_basis TEXT')
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(pipeline_steps)")}
-            migrations = {
-                "input_hash": "ALTER TABLE pipeline_steps ADD COLUMN input_hash TEXT",
-                "checkpoint_version": "ALTER TABLE pipeline_steps ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 1",
-                "attempt_count": "ALTER TABLE pipeline_steps ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
-            }
-            for column, statement in migrations.items():
-                if column not in columns:
-                    connection.execute(statement)
+    def stored_version(self) -> tuple[int, bool]:
+        """(PRAGMA user_version, whether the file already holds AICUT tables)."""
+        with closing(sqlite3.connect(self.path, timeout=self.connection_timeout_sec)) as connection:
+            version = connection.execute('PRAGMA user_version').fetchone()[0]
+            has_tables = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone()
+        return int(version), bool(has_tables)
 
-            timeline_columns = {row["name"] for row in connection.execute("PRAGMA table_info(edit_timeline)")}
-            if "pacing_reason" not in timeline_columns:
-                connection.execute("ALTER TABLE edit_timeline ADD COLUMN pacing_reason TEXT NOT NULL DEFAULT ''")
-            upload_columns = {row["name"] for row in connection.execute("PRAGMA table_info(upload_jobs)")}
-            upload_migrations = {
-                "publication_status": "ALTER TABLE upload_jobs ADD COLUMN publication_status TEXT NOT NULL DEFAULT 'PRIVATE'",
-                "scheduled_publish_at": "ALTER TABLE upload_jobs ADD COLUMN scheduled_publish_at TEXT",
-                "thumbnail_uploaded_at": "ALTER TABLE upload_jobs ADD COLUMN thumbnail_uploaded_at TEXT",
-                "upload_session_url": "ALTER TABLE upload_jobs ADD COLUMN upload_session_url TEXT",
-                "uploaded_bytes": "ALTER TABLE upload_jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0",
-                "attempt_count": "ALTER TABLE upload_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
-            }
-            for column, statement in upload_migrations.items():
-                if column not in upload_columns:
-                    connection.execute(statement)
-            reference_columns = {row["name"] for row in connection.execute("PRAGMA table_info(reference_analysis_jobs)")}
-            if "signal_options_json" not in reference_columns:
-                connection.execute(
-                    "ALTER TABLE reference_analysis_jobs ADD COLUMN signal_options_json TEXT NOT NULL DEFAULT '{}'")
+    def initialize(self) -> None:
+        """Create or upgrade the schema; an existing database is backed up first and restored on failure."""
+        version, has_tables = self.stored_version()
+        if version > SCHEMA_VERSION:
+            raise DatabaseVersionError(
+                f'이 DB는 더 새 버전의 AICUT에서 사용한 것입니다(DB v{version}, 이 앱 v{SCHEMA_VERSION}). '
+                '최신 AICUT로 여세요. 파일은 바꾸지 않았습니다.')
+        backup = None
+        if has_tables and version < SCHEMA_VERSION:
+            stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+            backup = self.backup_to(self.upgrade_backup_directory /
+                                    f'pre-upgrade-v{version}-to-v{SCHEMA_VERSION}-{stamp}.sqlite3')['path']
+        try:
+            with self.connect() as connection:
+                self._apply_schema(connection)
+                for target in range(version + 1, SCHEMA_VERSION + 1):
+                    if target in MIGRATIONS:
+                        MIGRATIONS[target](connection)
+                connection.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
+        except Exception as error:
+            if backup is None:
+                raise
+            self._restore_from(backup)
+            raise DatabaseVersionError(
+                f'DB 업그레이드(v{version}→v{SCHEMA_VERSION})에 실패해 업그레이드 전 상태로 되돌렸습니다. '
+                f'백업: {backup} · 원인: {error}') from error
+        self.upgrade_backup = backup
+
+    def _restore_from(self, backup: str) -> None:
+        with closing(sqlite3.connect(backup)) as source, \
+                closing(sqlite3.connect(self.path, timeout=self.connection_timeout_sec)) as target:
+            source.backup(target)
+
+    def _apply_schema(self, connection: sqlite3.Connection) -> None:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        if 'evidence_basis' not in {r['name'] for r in connection.execute('PRAGMA table_info(events)')}:
+            connection.execute('ALTER TABLE events ADD COLUMN evidence_basis TEXT')
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(pipeline_steps)")}
+        migrations = {
+            "input_hash": "ALTER TABLE pipeline_steps ADD COLUMN input_hash TEXT",
+            "checkpoint_version": "ALTER TABLE pipeline_steps ADD COLUMN checkpoint_version INTEGER NOT NULL DEFAULT 1",
+            "attempt_count": "ALTER TABLE pipeline_steps ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, statement in migrations.items():
+            if column not in columns:
+                connection.execute(statement)
+
+        timeline_columns = {row["name"] for row in connection.execute("PRAGMA table_info(edit_timeline)")}
+        if "pacing_reason" not in timeline_columns:
+            connection.execute("ALTER TABLE edit_timeline ADD COLUMN pacing_reason TEXT NOT NULL DEFAULT ''")
+        upload_columns = {row["name"] for row in connection.execute("PRAGMA table_info(upload_jobs)")}
+        upload_migrations = {
+            "publication_status": "ALTER TABLE upload_jobs ADD COLUMN publication_status TEXT NOT NULL DEFAULT 'PRIVATE'",
+            "scheduled_publish_at": "ALTER TABLE upload_jobs ADD COLUMN scheduled_publish_at TEXT",
+            "thumbnail_uploaded_at": "ALTER TABLE upload_jobs ADD COLUMN thumbnail_uploaded_at TEXT",
+            "upload_session_url": "ALTER TABLE upload_jobs ADD COLUMN upload_session_url TEXT",
+            "uploaded_bytes": "ALTER TABLE upload_jobs ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0",
+            "attempt_count": "ALTER TABLE upload_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, statement in upload_migrations.items():
+            if column not in upload_columns:
+                connection.execute(statement)
+        reference_columns = {row["name"] for row in connection.execute("PRAGMA table_info(reference_analysis_jobs)")}
+        if "signal_options_json" not in reference_columns:
+            connection.execute(
+                "ALTER TABLE reference_analysis_jobs ADD COLUMN signal_options_json TEXT NOT NULL DEFAULT '{}'")
 
     def backup_to(self, destination: str | Path) -> dict[str, Any]:
         target = Path(destination).expanduser().resolve()

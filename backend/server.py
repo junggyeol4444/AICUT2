@@ -171,7 +171,8 @@ def create_runtime(environment: dict[str, str] | os._Environ[str] | None = None)
     max_request_bytes = int(env.get("AICUT_MAX_REQUEST_BYTES", str(1024 * 1024)))
     if max_request_bytes <= 0:
         raise ValueError("AICUT_MAX_REQUEST_BYTES는 0보다 커야 합니다.")
-    database = Database(env.get("AICUT_DB", str(ROOT / "aicut.db")))
+    database = Database(env.get("AICUT_DB", str(ROOT / "aicut.db")),
+                        upgrade_backup_directory=env.get("AICUT_BACKUP_DIR") or None)
     from .editing_styles import export_style_library
     try:
         export_style_library(database)
