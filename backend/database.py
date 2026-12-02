@@ -149,11 +149,12 @@ def _remap_composed_evidence_conflicts(connection, manifest, *, include_episodes
 # schema.sql plus the column additions in ``_apply_schema``; databases made
 # before versioning report 0. Raise this and add an entry to ``MIGRATIONS``
 # for each later change.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # v2: activity_measurements table (created by schema.sql; nothing to convert).
 # v3: project_content_types table (created by schema.sql; nothing to convert).
 # v4: content_categories table, filled with the built-in categories and the
 #     categories already given to learned editing styles.
+# v5: reference_style_jobs table (created by schema.sql; nothing to convert).
 
 
 def _add_category(connection, category_id, value, *, builtin, position):

@@ -1,0 +1,415 @@
+"""Measure the editing of one finished video: cuts, burned-in captions and sound effects.
+
+Runs with the Python chosen in the app (torch + transformers), like style_worker.py.
+Reads a request JSON and writes a result JSON; progress lines go to stdout.
+
+Text on screen is read with PaddleOCR's PP-OCRv5 models through transformers (detection
+plus Korean recognition). Sudden sounds are ranked against sound-effect descriptions with
+CLAP. No model is downloaded unless the request allows it.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if __package__:
+    from . import reference_style as rs
+    from .style_worker import load_audio_model
+else:
+    import reference_style as rs
+    from style_worker import load_audio_model
+
+DETECTION_MODEL = 'PaddlePaddle/PP-OCRv5_mobile_det_safetensors'
+RECOGNITION_MODEL = 'PaddlePaddle/korean_PP-OCRv5_mobile_rec_safetensors'
+LOCAL_DETECTION_FOLDER = 'aicut-text-detection'
+LOCAL_RECOGNITION_FOLDER = 'aicut-text-recognition'
+MAX_READ_WIDTH = 1920
+MAX_SCORED_ONSETS = 400
+EFFECT_WINDOW_SEC = 0.6   # short, so the next sound does not leak into the window
+
+
+PROGRESS_FILE = None
+
+
+def progress(message):
+    """Latest step for the app (a small file it reads while this runs) and the console."""
+    print(message, flush=True)
+    if PROGRESS_FILE:
+        try:
+            Path(PROGRESS_FILE).write_text(message, encoding='utf-8')
+        except OSError:
+            pass
+
+
+def _model(root, local_folder, name):
+    local = root / local_folder
+    return str(local) if (local / 'config.json').is_file() else name
+
+
+def load_reader(model_directory, allow_download, device):
+    folder = str(model_directory or '')
+    if not folder.strip() or not Path(folder).is_absolute():
+        raise ValueError('실행 환경에서 모델 저장 폴더를 지정하세요. 글자 읽기 모델도 이 폴더를 사용합니다.')
+    root = Path(folder)
+    options = {'cache_dir': str(root / '.cache' / 'huggingface' / 'hub'), 'local_files_only': not allow_download}
+    try:
+        import torch
+        from transformers import AutoModelForObjectDetection, AutoModelForTextRecognition
+    except ImportError as error:
+        raise ValueError('설치된 transformers가 PP-OCRv5 글자 읽기 모델을 지원하지 않습니다. '
+                         '실행 환경 Python에서 transformers를 업데이트하세요(pip install -U transformers).') from error
+    detection_name = _model(root, LOCAL_DETECTION_FOLDER, DETECTION_MODEL)
+    recognition_name = _model(root, LOCAL_RECOGNITION_FOLDER, RECOGNITION_MODEL)
+    try:
+        detector = AutoModelForObjectDetection.from_pretrained(detection_name, use_safetensors=True, **options).eval()
+        reader = AutoModelForTextRecognition.from_pretrained(recognition_name, use_safetensors=True, **options).eval()
+        if Path(recognition_name).is_dir():
+            config = Path(recognition_name) / 'preprocessor_config.json'
+        else:
+            from huggingface_hub import hf_hub_download
+            config = hf_hub_download(recognition_name, 'preprocessor_config.json', cache_dir=options['cache_dir'],
+                                     local_files_only=options['local_files_only'])
+        characters = json.loads(Path(config).read_text(encoding='utf-8'))['character_list']
+    except (OSError, KeyError, ValueError) as error:
+        if options['local_files_only']:
+            raise ValueError('모델 폴더에 글자 읽기 모델이 없습니다. 학습 화면에서 글자 읽기 모델 다운로드를 허용하거나 '
+                             f'모델 폴더 안에 {LOCAL_DETECTION_FOLDER}·{LOCAL_RECOGNITION_FOLDER} 폴더를 넣어 주세요.') from error
+        raise
+    if device == 'cuda':
+        if not torch.cuda.is_available():
+            raise ValueError('선택한 CUDA 장치를 사용할 수 없습니다. 실행 환경을 확인하세요.')
+        detector, reader = detector.to('cuda'), reader.to('cuda')
+    return detector, reader, characters, {'detection': detection_name, 'recognition': recognition_name}
+
+
+def _every(native_fps, wanted_fps):
+    """Read every n-th decoded frame: the n and the resulting rate. Frame n of a constant-rate file is at n / fps,
+    so sample times are exact (FFmpeg's fps filter would move a frame by up to half a sample)."""
+    step = max(1, int(round(native_fps / wanted_fps)))
+    return step, native_fps / step
+
+
+def _frames(ffmpeg, path, step, scale, width, height, channels):
+    select = f"select='not(mod(n\\,{step}))'," if step > 1 else ''
+    command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-i', str(path), '-map', '0:v:0', '-an', '-sn',
+               '-vf', f'{select}{scale}', '-fps_mode', 'passthrough',
+               '-pix_fmt', 'rgb24' if channels == 3 else 'gray', '-f', 'rawvideo', '-']
+    import numpy as np
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    size = width * height * channels
+    try:
+        while True:
+            chunk = process.stdout.read(size)
+            if len(chunk) < size:
+                break
+            frame = np.frombuffer(chunk, np.uint8)
+            yield frame.reshape(height, width, channels) if channels == 3 else frame.reshape(height, width)
+    finally:
+        process.stdout.close()
+        error = process.stderr.read().decode('utf-8', 'replace')
+        if process.wait() and not error.strip().endswith('Broken pipe'):
+            raise ValueError('영상을 읽지 못했습니다: ' + error[-1500:])
+
+
+def read_text(frame, detector, reader, characters, side):
+    """Text pieces (box, text, score, characters) in one RGB frame."""
+    import numpy as np
+    import torch
+    from PIL import Image
+    height, width = frame.shape[:2]
+    ratio = min(1.0, side / max(width, height))
+    small_width = max(32, int(round(width * ratio / 32) * 32))
+    small_height = max(32, int(round(height * ratio / 32) * 32))
+    image = Image.fromarray(frame)
+    small = np.asarray(image.resize((small_width, small_height), Image.BILINEAR), np.float32) / 255
+    normalized = (small - np.array(rs.DETECTION_MEAN, np.float32)) / np.array(rs.DETECTION_STD, np.float32)
+    device = next(detector.parameters()).device
+    tensor = torch.from_numpy(normalized[:, :, ::-1].transpose(2, 0, 1).copy())[None].to(device)
+    with torch.inference_mode():
+        probability = detector(pixel_values=tensor).last_hidden_state[0, 0].float().cpu().numpy()
+    pieces = []
+    for x0, y0, x1, y1, score in rs.text_boxes(probability, width / small_width, height / small_height):
+        x0, y0 = int(x0), int(y0)
+        x1, y1 = min(width, int(round(x1))), min(height, int(round(y1)))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        crop = image.crop((x0, y0, x1, y1))
+        input_width = rs.recognition_width(*crop.size)
+        resized = np.asarray(crop.resize((input_width, rs.RECOGNITION_HEIGHT), Image.BILINEAR), np.float32) / 255
+        values = (resized - 0.5) / 0.5
+        if input_width < rs.RECOGNITION_MIN_WIDTH:
+            values = np.concatenate([values, np.zeros((rs.RECOGNITION_HEIGHT, rs.RECOGNITION_MIN_WIDTH - input_width, 3),
+                                                      np.float32)], axis=1)
+        tensor = torch.from_numpy(values.transpose(2, 0, 1).copy())[None].to(next(reader.parameters()).device)
+        with torch.inference_mode():
+            probabilities = reader(pixel_values=tensor).last_hidden_state[0].float().cpu().numpy()
+        decoded = rs.ctc_decode(probabilities, characters, left=x0, width=x1 - x0, input_width=input_width)
+        if decoded['text'].strip() and decoded['score'] >= 0.5:
+            pieces.append({'box': [x0, y0, x1, y1], 'text': decoded['text'], 'score': decoded['score'],
+                           'chars': decoded['chars']})
+    return pieces
+
+
+def measure_look(frame, block):
+    """Caption look from the frame where it was read."""
+    height, width = frame.shape[:2]
+    x0, y0, x1, y1 = block['box']
+    line_height = min(line['box'][3] - line['box'][1] for line in block['lines'])
+    pad = max(4, int(0.4 * line_height))
+    left, top = max(0, int(x0) - pad), max(0, int(y0) - pad)
+    right, bottom = min(width, int(x1) + pad), min(height, int(y1) + pad)
+    lines = [{'box': [line['box'][0] - left, line['box'][1] - top, line['box'][2] - left, line['box'][3] - top],
+              'chars': [{**character, 'x': character['x'] - left} for piece in line['pieces'] for character in piece['chars']]}
+             for line in block['lines']]
+    return rs.caption_look(frame[top:bottom, left:right], lines, height)
+
+
+def caption_pass(request, size, reader_models):
+    ffmpeg, video = request['ffmpeg'], request['video']
+    step, rate = _every(float(request.get('frame_rate') or 30.0), float(request['ocr'].get('sample_fps') or 2.0))
+    side = int(request['ocr'].get('detection_side') or 736)
+    width, height = size
+    detector, reader, characters = reader_models
+    tracker = rs.CaptionTracker(1 / rate)
+    looks = {}
+    duration = float(request['duration_sec'])
+    total = max(1, int(duration * rate))
+    for index, frame in enumerate(_frames(ffmpeg, video, step, f'scale={width}:{height}', width, height, 3)):
+        time_sec = index / rate
+        blocks = [block for block in rs.text_blocks(rs.text_lines(read_text(frame, detector, reader, characters, side)))
+                  if rs.normalized_text(block['text'])]
+        before = {id(track): track['best'] for track in tracker.active}
+        tracker.add(time_sec, blocks)
+        for track in tracker.active:
+            if before.get(id(track)) is not track['best'] or id(track) not in looks:
+                looks[id(track)] = measure_look(frame, track['best'])
+        if index % max(1, int(rate * 30)) == 0:
+            progress(f'자막 읽는 중 {min(100, round(100 * index / total))}% ({time_sec:.0f}/{duration:.0f}초)')
+    tracks = tracker.finish()
+    for track in tracks:
+        track['look'] = looks.get(id(track))
+        best = track.pop('best')
+        track['score'] = best['score']
+        track['lines'] = [{'box': [round(v, 1) for v in line['box']], 'text': line['text']} for line in best['lines']]
+        track['box'] = [round(v, 1) for v in track['box']]
+    return tracks, rate
+
+
+def caption_regions(tracks, width, height, limit=60):
+    """Distinct screen regions captions used, to time their changes in the cut pass."""
+    regions, owners = [], []
+    for track in tracks:
+        x0, y0, x1, y1 = track['box']
+        box = (x0 / width, y0 / height, x1 / width, y1 / height)
+        for position, region in enumerate(regions):
+            if rs._iou(region, box) >= 0.5:
+                owners.append(position)
+                break
+        else:
+            if len(regions) < limit:
+                regions.append(box)
+                owners.append(len(regions) - 1)
+            else:
+                owners.append(None)
+    return regions, owners
+
+
+def cut_pass(request, regions):
+    height, width = rs.CUT_FRAME
+    step, fps = _every(float(request.get('frame_rate') or 30.0), 30.0)
+    detector = rs.CutDetector(fps, regions=regions)
+    duration = float(request['duration_sec'])
+    for index, frame in enumerate(_frames(request['ffmpeg'], request['video'], step, f'scale={width}:{height}',
+                                          width, height, 1)):
+        detector.push(frame)
+        if index % int(fps * 60) == 0:
+            progress(f'컷 찾는 중 {min(100, round(100 * index / max(1, duration * fps)))}%')
+    return detector.finish(), detector.region_differences, fps
+
+
+def _audio(ffmpeg, video, track, rate):
+    import numpy as np
+    command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-i', str(video), '-map', f'0:a:{track}', '-vn',
+               '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-']
+    result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode:
+        raise ValueError('소리를 읽지 못했습니다: ' + result.stderr.decode('utf-8', 'replace')[-1500:])
+    return np.frombuffer(result.stdout, np.float32)
+
+
+def _windows(ffmpeg, video, track, starts, length_sec=1.0, rate=48000):
+    """One-second windows at the given (sorted) start times, read from a single streamed decode."""
+    import numpy as np
+    command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-i', str(video), '-map', f'0:a:{track}', '-vn',
+               '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-']
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    length = int(length_sec * rate)
+    wanted = [(max(0, int(start * rate)), position) for position, start in enumerate(starts)]
+    windows = [np.zeros(length, np.float32) for _ in starts]
+    offset, pending = 0, 0
+    try:
+        while pending < len(wanted):
+            block = process.stdout.read(rate * 4 * 10)
+            if not block:
+                break
+            values = np.frombuffer(block[:len(block) // 4 * 4], np.float32)
+            end = offset + len(values)
+            for first, position in wanted[pending:]:
+                if first >= end:
+                    break
+                lo, hi = max(first, offset), min(first + length, end)
+                if hi > lo:
+                    windows[position][lo - first:hi - first] = values[lo - offset:hi - offset]
+            while pending < len(wanted) and wanted[pending][0] + length <= end:
+                pending += 1
+            offset = end
+    finally:
+        process.stdout.close()
+        process.kill()
+        process.wait()
+    return windows
+
+
+def sound_pass(request):
+    """Sudden sounds, the ones that stand out as added effects and, with the sound model, what each resembles."""
+    sound = request.get('sound') or {}
+    track = int(request.get('audio_track_index') or 0)
+    samples = _audio(request['ffmpeg'], request['video'], track, rs.SOUND_RATE)
+    flux, level = rs.onset_strength(samples)
+    onsets = rs.find_onsets(flux, level)
+    candidates = rs.effect_candidates(onsets)[:MAX_SCORED_ONSETS]
+    progress(f'갑자기 커진 소리 {len(onsets)}곳, 효과음으로 보이는 소리 {len(candidates)}곳')
+    if not sound.get('enabled') or not candidates:
+        return onsets, candidates, None
+    processor, model = load_audio_model({'model_download_directory': sound.get('model_directory', ''),
+                                         'allow_audio_model_download': bool(sound.get('allow_download'))})
+    if sound.get('device') == 'cuda':
+        model = model.to('cuda')
+    import numpy as np
+    import torch
+    windows = _windows(request['ffmpeg'], request['video'], track,
+                       [max(0.0, item['time_sec'] - 0.05) for item in candidates], length_sec=EFFECT_WINDOW_SEC)
+    keys = list(rs.EFFECT_DESCRIPTIONS)
+    texts = [rs.EFFECT_DESCRIPTIONS[key] for key in keys]
+    rankings = []
+    for start in range(0, len(candidates), 16):
+        inputs = processor(text=texts, audio=windows[start:start + 16], sampling_rate=48000, return_tensors='pt', padding=True)
+        device = getattr(model, 'device', 'cpu')
+        if str(device) != 'cpu':
+            inputs = inputs.to(device)
+        with torch.inference_mode():
+            logits = model(**inputs).logits_per_audio.float().cpu().numpy()
+        for row in logits:
+            order = np.argsort(-row)
+            rankings.append([{'key': keys[index], 'score': round(float(row[index]), 3)} for index in order[:3]])
+        progress(f'효과음 종류 비교 {min(len(candidates), start + 16)}/{len(candidates)}')
+    return onsets, candidates, rankings
+
+
+def analyze(request):
+    started = time.time()
+    width, height = int(request['width']), int(request['height'])
+    if width > MAX_READ_WIDTH:
+        height, width = int(round(height * MAX_READ_WIDTH / width / 2) * 2), MAX_READ_WIDTH
+    duration = float(request['duration_sec'])
+    transcript = request.get('transcript') or []
+    limitations = []
+    timings = {}
+    tracks, sample_rate = [], None
+    models = {}
+    if (request.get('ocr') or {}).get('enabled', True):
+        ocr = request['ocr']
+        detector, reader, characters, models = load_reader(ocr.get('model_directory'), bool(ocr.get('allow_download')),
+                                                           ocr.get('device', 'cpu'))
+        progress('자막 읽기 시작')
+        tracks, sample_rate = caption_pass(request, (width, height), (detector, reader, characters))
+        timings['captions_sec'] = round(time.time() - started, 1)
+    else:
+        limitations.append('글자 읽기를 끄고 측정해 자막은 재지 않았습니다.')
+    regions, owners = caption_regions(tracks, width, height)
+    progress('컷 찾기 시작')
+    mark = time.time()
+    cut_result, region_differences, fps = cut_pass(request, regions)
+    timings['cuts_sec'] = round(time.time() - mark, 1)
+    if tracks and sample_rate:
+        rs.refine_caption_times(tracks, [region_differences[owner] if owner is not None else []
+                                         for owner in owners], fps, 1 / sample_rate)
+    cuts = cut_result['cuts']
+    cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
+    effects = None
+    onsets = []
+    if request.get('has_audio'):
+        mark = time.time()
+        onsets, candidates, rankings = sound_pass(request)
+        starts = [track['start_sec'] for track in tracks]
+        effects = rs.sound_effects(candidates, rankings, transcript, cut_times, starts)
+        if rankings is None:
+            limitations.append('소리 모델 없이 측정해 효과음 종류는 고르지 않았습니다(위치만 셌습니다).')
+        timings['sound_sec'] = round(time.time() - mark, 1)
+    captions = rs.caption_summary(tracks, duration, width, height, transcript)
+    if not transcript:
+        limitations.append('음성 인식 결과가 없어 말 자막과 다른 자막을 나누지 못했습니다.')
+    limitations += [
+        '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다.',
+        '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과(튀어나옴·타자 효과)는 재지 않았습니다.' % (sample_rate or 0),
+        '글자 크기는 채움 글자의 높이이고 글꼴은 알 수 없습니다.',
+        '효과음은 주변보다 8dB 이상 갑자기 커진 소리입니다. 말소리만큼 작은 효과음은 놓치고, 영상 속 실제 소리(문 닫힘 등)도 효과음으로 셀 수 있습니다. '
+        '종류는 소리 모델이 가장 비슷하다고 본 설명이며 공개 게임 효과음으로 재 보니 자주 틀렸습니다.',
+    ]
+    return {
+        'version': rs.VERSION,
+        'video': {'duration_sec': duration, 'width': int(request['width']), 'height': int(request['height']),
+                  'frame_rate': request.get('frame_rate'), 'read_width': width, 'read_height': height},
+        'models': models,
+        'cuts': {**rs.shot_summary(cuts, cut_result['gradual'], duration),
+                 'events': [{key: cut[key] for key in ('time_sec', 'kind', 'zoom', 'center', 'similarity') if key in cut}
+                            for cut in cuts][:500],
+                 'gradual': cut_result['gradual'][:100], 'flashes': cut_result['flashes'][:100]},
+        'captions': {**captions,
+                     'events': [{key: track.get(key) for key in ('start_sec', 'end_sec', 'text', 'box', 'look', 'speech_share',
+                                                               'speech_offset_sec', 'score')} for track in tracks][:600]},
+        'speech': rs.speech_summary(transcript, cut_times),
+        'sound_effects': {**(rs.effect_summary(effects, duration) or {}), 'sudden_sounds': len(onsets),
+                          'events': (effects or [])[:300]} if request.get('has_audio') else None,
+        'limitations': limitations,
+        'timings': {**timings, 'total_sec': round(time.time() - started, 1)},
+    }
+
+
+def _json_value(value):
+    """numpy numbers and arrays as plain JSON values."""
+    if hasattr(value, 'tolist'):
+        return value.tolist()
+    if hasattr(value, 'item'):
+        return value.item()
+    raise TypeError(f'{type(value).__name__} is not JSON serializable')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--request', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--progress')
+    args = parser.parse_args(argv)
+    global PROGRESS_FILE
+    PROGRESS_FILE = args.progress
+    request = json.loads(Path(args.request).read_text(encoding='utf-8'))
+    try:
+        result = analyze(request)
+    except ValueError as error:
+        print(str(error), file=sys.stderr, flush=True)
+        return 2
+    Path(args.output).write_text(json.dumps(result, ensure_ascii=False, default=_json_value), encoding='utf-8')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

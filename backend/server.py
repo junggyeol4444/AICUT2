@@ -48,6 +48,7 @@ from .static_files import StaticFileError, resolve_static_file
 from .environment import SettingsStore, inspect_environment, production_options, merge_run_options
 from .tool_install import ToolInstaller
 from .edit_learning import EditLearningManager, has_pending_style_export
+from .reference_style_jobs import ReferenceStyleManager
 from .model_selection import ModelSelection
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +102,7 @@ class Runtime:
     tool_installer: ToolInstaller
     scheduler: RuntimeScheduler | None = None
     edit_learning: EditLearningManager | None = None
+    reference_style: ReferenceStyleManager | None = None
     accounts: DesktopAccounts | None = None
     model_selection: ModelSelection | None = None
     reference_queue: ReferenceQueue | None = None
@@ -114,6 +116,8 @@ class Runtime:
             kinds.append('analysis')
         if self.edit_learning and self.edit_learning.active():
             kinds.append('learning')
+        if self.reference_style and self.reference_style.active():
+            kinds.append('reference_learning')
         if self.reference_queue and self.reference_queue.working:
             kinds.append('reference')
         if self.uploads.active():
@@ -153,6 +157,8 @@ class Runtime:
             self.model_selection.shutdown()
         if self.edit_learning:
             self.edit_learning.shutdown()
+        if self.reference_style:
+            self.reference_style.shutdown()
         self.tool_installer.shutdown()
         if self.scheduler:
             self.scheduler.stop(5)
@@ -196,6 +202,7 @@ def create_runtime(environment: dict[str, str] | os._Environ[str] | None = None)
     runtime = Runtime(
         database=database, pipeline=PipelineManager(database), uploads=uploads,
         edit_learning=EditLearningManager(database, settings),
+        reference_style=ReferenceStyleManager(database, settings),
         reference_queue=ReferenceQueue(database, settings),
         youtube_oauth=youtube_oauth, auth=ApiKeyGuard(env.get("AICUT_API_KEY")),
         max_request_bytes=max_request_bytes,
@@ -360,6 +367,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(self.runtime.database.list_strategy_versions(channel_ref))
             elif path == '/api/learning/compare':
                 self.json(self.runtime.edit_learning.list())
+            elif path == '/api/learning/reference-video':
+                self.json(self.runtime.reference_style.list())
             elif path == '/api/learning/styles':
                 from .editing_styles import list_styles
                 self.json([{**s, 'learning_examples': [
@@ -415,10 +424,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                                          HTTPStatus.CONFLICT)
                     self.runtime.database.recover_claimed_project(stage_project)
             model_busy = self.runtime.model_selection.busy()
-            learning_busy = any(job['status'] in ('QUEUED', 'RUNNING') for job in self.runtime.edit_learning.list())
+            learning_busy = (any(job['status'] in ('QUEUED', 'RUNNING') for job in self.runtime.edit_learning.list())
+                             or bool(self.runtime.reference_style and self.runtime.reference_style.active()))
             if path in {'/api/runtime/models/compare', '/api/runtime/models/download'} and (self.runtime.pipeline.has_running_jobs() or learning_busy):
                 return self.json({'error': 'runtime_busy', 'message': '영상 작업이 끝난 뒤 모델을 비교하거나 다운로드하세요.'}, HTTPStatus.CONFLICT)
-            if model_busy and (path == '/api/runtime/settings' or path == '/api/learning/compare' or (path.startswith('/api/projects/') and path.endswith('/run'))):
+            if model_busy and (path in ('/api/runtime/settings', '/api/learning/compare', '/api/learning/reference-video')
+                               or (path.startswith('/api/projects/') and path.endswith('/run'))):
                 return self.json({'error': 'runtime_busy', 'message': '모델 작업이 끝난 뒤 실행하거나 직접 선택으로 전환하세요.'}, HTTPStatus.CONFLICT)
             environment_busy = self.runtime.tool_installer.status()['status'] in {'DOWNLOADING', 'VERIFYING'}
             if path in {'/api/runtime/settings', '/api/runtime/tools/ffmpeg'} and (self.runtime.pipeline.has_running_jobs() or environment_busy):
@@ -535,6 +546,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(profile, HTTPStatus.CREATED)
             elif path == '/api/learning/compare':
                 self.json(self.runtime.edit_learning.start(payload['source_path'], payload['output_path'],payload.get('analysis')), HTTPStatus.ACCEPTED)
+            elif path == '/api/learning/reference-video':
+                self.json(self.runtime.reference_style.start(payload.get('video'), payload.get('options')), HTTPStatus.ACCEPTED)
+            elif path.startswith('/api/learning/reference-video/') and path.endswith('/cancel'):
+                self.json(self.runtime.reference_style.cancel(path.split('/')[4]))
+            elif path.startswith('/api/learning/reference-video/') and path.endswith('/approve'):
+                self.json(self.runtime.reference_style.approve(path.split('/')[4], payload.get('target'), payload.get('parts')))
+            elif path.startswith('/api/learning/reference-video/') and path.endswith('/delete'):
+                self.json(self.runtime.reference_style.remove(path.split('/')[4]))
             elif path.startswith('/api/learning/styles/'):
                 from .editing_styles import update_style
                 self.json(update_style(self.runtime.database, path.split('/')[4], payload))

@@ -412,3 +412,15 @@ CREATE TABLE IF NOT EXISTS content_categories (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Learning an editing style from one finished video (backend/reference_style_jobs.py).
+CREATE TABLE IF NOT EXISTS reference_style_jobs (
+  job_id TEXT PRIMARY KEY,
+  input TEXT NOT NULL,
+  status TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  error TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

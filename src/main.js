@@ -29,6 +29,7 @@ import { createEpisodeVersion } from './episode-version.js';
 import { thumbnailDesignHtml, thumbnailUploadButton, bindThumbnailDesign } from './thumbnail-design.js';
 import { updatePanelHtml, bindUpdatePanel, startupUpdateNotice } from './update-check.js';
 import { contentTypeSelectHtml, bindContentTypePanel, categoryManagerHtml, bindCategoryManager } from './content-type.js';
+import { referenceFormHtml, referenceJobsHtml, bindReferenceLearning } from './reference-learning.js';
 
 const state = {
   learningDrafts: new Map(),
@@ -36,7 +37,7 @@ const state = {
   learningStyleDetailsDrafts: new Map(),
   profile: {name:'로컬 워크스페이스',language:'ko'}, accounts: null, profileEpisodes: [], uploadJobs: [], profileProject: '', view: 'workspace', outputFolders: {}, reviewTab: 'output', outputDetails: new Set(), memoryDetails: new Set(), memoryEvidence: new Map(), candidateEvidence: new Set(), selectedCandidate: '01', selectedProject: null, filter: '전체', modal: null,
   toastTimer: null, runtimeOnline: false, projects: [], candidates: [], events: [], episodes: [], logs: [], projectChosen: false,
-  job: null, timeline: null, busy: false, references: [], knowledge: [], selectedEpisode: null, calibrations: [], environment: null, settings: null, learningJobs: [], learningAudioTrack:0, learningSkipAudio:false, learningWorkspace:'', visualSearchEnabled:false, visualSearchInterval:'', visualSearchCount:'', editingStyles: [], contentCategories: [], styleCategory:"", learningInputs: {source:{kind:"local",local:"",youtube:"",track:null},output:{kind:"local",local:"",youtube:"",track:0}},
+  job: null, timeline: null, busy: false, references: [], knowledge: [], selectedEpisode: null, calibrations: [], environment: null, settings: null, learningJobs: [], learningAudioTrack:0, learningSkipAudio:false, learningWorkspace:'', visualSearchEnabled:false, visualSearchInterval:'', visualSearchCount:'', editingStyles: [], contentCategories: [], referenceInput: {kind:'youtube', value:''}, referenceJobs: [], styleCategory:"", learningInputs: {source:{kind:"local",local:"",youtube:"",track:null},output:{kind:"local",local:"",youtube:"",track:0}},
 };
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -366,6 +367,7 @@ function learningView() {
   return `<div class="page">${pageHeader('EDITING EXAMPLES','편집법 학습','원본과 완성 영상을 비교하고, 확인한 편집 예시를 다음 자동 편집에 반영합니다.')}
   ${fontCandidatesPanel()}${colorGradePanel()}
   ${categoryManagerHtml(state.contentCategories,escapeHtml)}
+  ${referenceFormHtml(state.referenceInput,escapeHtml)}${referenceJobsHtml(state.referenceJobs,state.editingStyles,state.contentCategories,escapeHtml)}
   <section class="panel style-library"><h3>저장된 편집법</h3><datalist id="style-categories">${[...new Set([...state.contentCategories.map(c=>c.name),...state.editingStyles.map(s=>s.category)])].map(c=>`<option value="${escapeHtml(c)}">`).join('')}</datalist>${state.editingStyles.map(s=>styleEditorHtml(s,styleKinds,escapeHtml)).join('')||'<p>비교 결과를 검토하고 이름·카테고리를 지정하면 여기에 저장됩니다.</p>'}</section>
   <section class="panel learning-form">${[['source','원본 영상'],['output','마음에 드는 완성 영상']].map(([role,label])=>{const input=state.learningInputs[role];return `<div class="learning-input"><label for="learning-${role}-kind">${label}</label><select id="learning-${role}-kind" data-learning-kind="${role}"><option value="local" ${input.kind==='local'?'selected':''}>로컬 파일</option><option value="youtube" ${input.kind==='youtube'?'selected':''}>유튜브 링크</option></select><input id="learning-${role}" data-learning-value="${role}" value="${escapeHtml(input[input.kind])}" ${input.kind==='local'?'readonly':''} placeholder="${input.kind==='local'?'영상 파일을 선택하세요':'https://www.youtube.com/watch?v=…'}" aria-label="${label} ${input.kind==='local'?'파일 경로':'유튜브 링크'}"><label>대사 오디오 트랙 (첫 트랙 0)<input type="number" min="0" step="1" data-learning-track="${role}" id="learning-${role}-track" value="${input.track??(role==='source'?(state.settings?.stt_track_index??0):0)}"></label>${input.kind==='local'?`<button data-learning-file="${role}">${label} 선택</button>`:''}</div>`}).join('')}
   <p>원본과 완성본에 로컬 파일과 유튜브 링크를 각각 선택할 수 있습니다. 유튜브는 최초 실행 시 가져오기 도구를 설치하며, 분석 후 다운로드한 임시 영상은 삭제하고 대사와 비교 결과를 남깁니다.</p>
@@ -383,7 +385,7 @@ function learningView() {
   ${job.status==='REVIEW_PENDING'?`${styleReview(job)}<p>${escapeHtml(job.result.basis)} · 실제로 일치하는 행만 선택하세요.</p><div style="max-height:420px;overflow:auto"><table><thead><tr><th>확인</th><th>원본 시각 / 대사</th><th>완성본 시각 / 대사</th><th>대응 근거</th></tr></thead><tbody>${(job.result.matches||[]).map((match,index)=>learningMatchRow(match,index,escapeHtml)).join('')}</tbody></table></div><label>다음 편집에 참고할 편집 의도<textarea class="learning-feedback" placeholder="예: 상황 설명을 남긴 뒤 반응 장면으로 이어 주세요."></textarea></label><button data-approve-learning="${escapeHtml(job.job_id)}">확인한 편집법과 대응 구간 저장</button>`:''}</section>`).join('')}</div>`;
 }
 
-async function loadLearning() { await mutate(async()=>{let categories;[state.learningJobs,state.editingStyles,state.settings,categories]=await Promise.all([api.learningJobs(),api.editingStyles(),api.settings(),api.contentCategories()]);state.contentCategories=categories.categories;setView('learning')}); }
+async function loadLearning() { await mutate(async()=>{let categories;[state.learningJobs,state.editingStyles,state.settings,categories,state.referenceJobs]=await Promise.all([api.learningJobs(),api.editingStyles(),api.settings(),api.contentCategories(),api.referenceLearningJobs()]);state.contentCategories=categories.categories;setView('learning')}); }
 
 function calibrationView() {
   return `<div class="page">${pageHeader('CHANNEL CALIBRATION','캘리브레이션','저장된 측정 결과만 표시합니다.')}${state.calibrations.map(profile=>`<article class="panel"><h3>${escapeHtml(profile.name)}</h3><p>${escapeHtml(profile.channel_ref)} · ${escapeHtml(profile.measured_at)}</p><details><summary>측정 파라미터</summary><pre>${escapeHtml(JSON.stringify(profile.params,null,2))}</pre></details></article>`).join('')||'<p>측정된 프로파일이 없습니다.</p>'}</div>`;
@@ -863,6 +865,7 @@ function bindCommon() {
   $$('[data-learning-file]').forEach(el=>el.onclick=()=>mutate(async()=>{const path=await globalThis.aicutDesktop.selectMedia();if(path){const role=el.dataset.learningFile;state.learningInputs[role].local=path;document.getElementById('learning-'+role).value=path}}));
   $$('[data-action="refresh-learning"]').forEach(el=>el.onclick=loadLearning);
   bindCategoryManager(document,api,async message=>{await loadLearning();toast(message)});
+  bindReferenceLearning(document,api,{state:state.referenceInput,workspace:()=>state.learningWorkspace,pickFile:()=>globalThis.aicutDesktop?.selectMedia?.(),refresh:loadLearning,notify:toast});
   $$('[data-action="choose-learning-workspace"]').forEach(el=>el.onclick=async()=>{const folder=await globalThis.aicutDesktop.selectOutput();if(folder){state.learningWorkspace=folder;$('#learning-workspace').value=folder;$('#toast').classList.remove('show')}});
   $$('[data-action="compare-editing"]').forEach(el=>el.onclick=async()=>{if((state.learningInputs.source.kind==='youtube'||state.learningInputs.output.kind==='youtube')&&!state.learningWorkspace){toast('유튜브 영상을 가져올 학습 작업 폴더를 선택해 주세요.',true);return}const result=await mutate(()=>api.compareEditing({source_path:$('#learning-source').value,output_path:$('#learning-output').value,analysis:{workspace_directory:state.learningWorkspace,...visualSearchOptions($('#style-visual-search').checked,$('#source-visual-interval').value,$('#source-visual-count').value),source_audio_track_index:Number($('#style-source-audio-track').value),audio_track_index:Number($('#style-audio-track').value),source_track_index:Number($('#learning-source-track').value),output_track_index:Number($('#learning-output-track').value),vision_model:$('#style-vision-model').value,interval_sec:Number($('#style-interval').value),audio_interval_sec:Number($('#style-audio-interval').value),allow_audio_model_download:$('#style-audio-download').checked,skip_audio_analysis:$('#style-skip-audio').checked}}));if(result)await loadLearning()});
   $$('[data-cancel-learning]').forEach(el=>el.onclick=async()=>{await mutate(()=>api.cancelLearning(el.dataset.cancelLearning));await loadLearning()});
@@ -1014,6 +1017,14 @@ withFallback(() => api.health(), null).then(async health => {
 
 document.addEventListener('keydown', e=>{if(e.key==='Escape'&&state.modal){state.modal=null;$('#modal-root').innerHTML=''}if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();toast('프로젝트·후보·사건 통합 검색')}});
 
+let pollingReference=false;
+setInterval(async()=>{
+  // Single-video learning runs for minutes: refresh its progress while the learning page is open.
+  if(pollingReference||state.view!=='learning'||state.busy||state.modal||document.activeElement?.matches('input,textarea,select,summary'))return;
+  if(!state.referenceJobs.some(job=>job.status==='QUEUED'||job.status==='RUNNING'))return;
+  pollingReference=true;
+  try{state.referenceJobs=await api.referenceLearningJobs();setView('learning')}catch(error){showActionError(error)}finally{pollingReference=false}
+},4000);
 let pollingProject=false;
 setInterval(async()=>{
   if(document.activeElement?.matches('input,textarea,select,summary'))return;

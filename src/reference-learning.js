@@ -1,0 +1,160 @@
+// Learn an editing style from one finished video (YouTube link or local file): measure, review, save.
+const plain = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+const STATUS = {QUEUED: '대기 중', RUNNING: '재는 중', REVIEW_PENDING: '확인 필요', APPROVED: '편집법에 넣음',
+  FAILED: '실패', CANCELLED: '중지됨'};
+export const PARTS = [['cuts', '컷 편집'], ['captions', '자막'], ['speech', '말 사이 공백'], ['sound_effects', '효과음']];
+const BANDS = {top: '위', middle: '가운데', bottom: '아래'};
+const KINDS = {hard: '일반 컷', jump: '점프 컷', punch_in: '확대 컷', punch_out: '축소 컷', dissolve: '디졸브',
+  fade_black: '검은 화면 전환', fade_white: '흰 화면 전환'};
+
+const number = (value, digits = 1) => (typeof value === 'number' && Number.isFinite(value) ? Number(value.toFixed(digits)).toString() : '—');
+const percent = value => (typeof value === 'number' ? `${Math.round(value * 100)}%` : '—');
+
+export function cutsText(cuts) {
+  if (!cuts) return '측정하지 않았습니다.';
+  const length = cuts.shot_length_sec || {};
+  const kinds = Object.entries(cuts.per_minute || {}).map(([kind, rate]) => `${KINDS[kind] || kind} ${number(rate)}회/분`).join(', ');
+  const zoom = cuts.punch_in_zoom ? ` 확대 컷 배율 중간 ${number(cuts.punch_in_zoom.median, 2)}배.` : '';
+  return `컷 ${number(cuts.cuts_per_minute)}회/분, 장면 길이 중간 ${number(length.median)}초 (짧은 10% ${number(length.p10)}초, 긴 10% ${number(length.p90)}초).`
+    + (kinds ? ` 종류: ${kinds}.` : '') + zoom;
+}
+
+function captionGroupText(group, label) {
+  if (!group) return `${label}: 없음.`;
+  const look = group.look || {};
+  const shape = look.kind === 'box' ? `${look.fill_color} 글자에 ${look.box_color} 상자`
+    : look.kind === 'outline' ? `${look.fill_color} 글자에 ${look.outline_color} 테두리 ${number(look.outline_px, 0)}px`
+      : `${look.fill_color || '—'} 글자(테두리 없음)`;
+  const emphasis = group.emphasis?.share ? ` 강조 단어가 있는 자막 ${percent(group.emphasis.share)} (색 ${Object.keys(group.emphasis.colors || {}).join(', ')}; 예: ${(group.emphasis.examples || []).slice(0, 5).join(', ')}).` : ' 강조 단어 없음.';
+  const offset = group.start_after_speech_sec ? ` 말보다 ${number(group.start_after_speech_sec.median, 2)}초 ${group.start_after_speech_sec.median >= 0 ? '늦게' : '먼저'} 나옴.` : '';
+  return `${label}: ${group.count}개 (${number(group.per_minute)}개/분), 화면 ${BANDS[group.band] || '—'}쪽 (아래 여백 ${percent(group.bottom_margin)}), `
+    + `글자 높이 화면의 ${number((group.glyph_height_ratio || 0) * 100)}%, 글자 수 중간 ${number(group.characters?.median, 0)}자, `
+    + `표시 시간 중간 ${number(group.duration_sec?.median)}초 (초당 ${number(group.characters_per_sec)}자). 모양: ${shape}.${emphasis}${offset}`;
+}
+
+export function captionsText(captions) {
+  if (!captions) return '측정하지 않았습니다.';
+  const covered = typeof captions.speech_covered_share === 'number' ? ` 말한 시간의 ${percent(captions.speech_covered_share)}에 자막이 있음.` : '';
+  const fixed = (captions.fixed_text || []).length ? ` 계속 떠 있는 글자(로고 등): ${(captions.fixed_text || []).map(item => item.text ?? item).join(', ')}.` : '';
+  const split = captions.transcript_available === false ? ' (말을 알아듣지 못해 말 자막과 다른 자막을 나누지 않았습니다.)' : '';
+  return `${captionGroupText(captions.speech_captions, '말 자막')} ${captionGroupText(captions.other_captions, '그 밖의 자막')}${covered}${fixed}${split}`;
+}
+
+export function speechText(speech) {
+  if (!speech) return '말을 알아듣지 못해 재지 않았습니다.';
+  return `말 사이 공백 중간 ${number(speech.pause_sec?.median, 2)}초 (긴 10% ${number(speech.pause_sec?.p90, 2)}초), 0.5초 넘는 공백 ${percent(speech.long_pause_share)}. `
+    + `컷 가운데 말하는 도중에 자른 비율 ${percent(speech.cuts_inside_words_share)}.`;
+}
+
+export function effectsText(effects) {
+  if (!effects) return '소리가 없어 재지 않았습니다.';
+  if (!effects.count) return `효과음으로 보이는 소리가 없었습니다 (갑자기 커진 소리 ${effects.sudden_sounds || 0}곳 중).`;
+  const kinds = Object.entries(effects.kinds || {}).map(([kind, count]) => `${kind} ${count}`).join(', ');
+  return `효과음 ${effects.count}개 (${number(effects.per_minute)}개/분): 컷에 맞춘 것 ${percent(effects.at_cut_share)}, 자막이 나올 때 ${percent(effects.at_caption_share)}, `
+    + `말하는 도중 ${percent(effects.during_speech_share)}. 비슷한 소리(모델 추정): ${kinds || '—'}.`;
+}
+
+const TEXTS = {cuts: cutsText, captions: captionsText, speech: speechText, sound_effects: effectsText};
+
+export function referenceFormHtml(state, escape = plain) {
+  const input = state || {};
+  return `<section class="panel reference-learning"><h3>완성 영상 하나로 편집법 배우기</h3>
+    <p>원본 없이 유튜브에 올라온 영상(또는 로컬 완성 영상) 하나에서 컷 편집, 자막 다는 방식(위치·크기·색·테두리·강조 단어·나오는 시간), 효과음이 들어간 곳, 말 사이 공백을 잽니다. 결과를 확인한 뒤 고른 카테고리의 편집법(사람별)에 넣습니다.</p>
+    <label>영상<select data-reference-kind><option value="youtube" ${input.kind !== 'local' ? 'selected' : ''}>유튜브 링크</option><option value="local" ${input.kind === 'local' ? 'selected' : ''}>로컬 파일</option></select></label>
+    <input data-reference-video value="${escape(input.value || '')}" ${input.kind === 'local' ? 'readonly' : ''} placeholder="${input.kind === 'local' ? '영상 파일을 선택하세요' : 'https://www.youtube.com/watch?v=…'}">
+    ${input.kind === 'local' ? '<button type="button" data-action="reference-file">파일 선택</button>' : ''}
+    <label>소리 트랙 (첫 트랙 0)<input type="number" min="0" step="1" data-reference-track value="${escape(input.track ?? 0)}"></label>
+    <label><input type="checkbox" data-reference-read ${input.read === false ? '' : 'checked'}> 화면의 자막 읽기 (글자 읽기 모델 PP-OCRv5, 한국어)</label>
+    <label><input type="checkbox" data-reference-text-download ${input.textDownload ? 'checked' : ''}> 글자 읽기 모델이 없으면 내려받기 (Hugging Face PaddlePaddle, 약 42MB)</label>
+    <label>자막 읽는 간격 (초당 장 수)<input type="number" min="0.5" max="5" step="0.5" data-reference-rate value="${escape(input.rate ?? 2)}"></label>
+    <label><input type="checkbox" data-reference-sound ${input.sound === false ? '' : 'checked'}> 효과음 종류 비교 (소리 모델 CLAP)</label>
+    <label><input type="checkbox" data-reference-sound-download ${input.soundDownload ? 'checked' : ''}> 소리 모델이 없으면 내려받기 (약 600MB)</label>
+    <small>학습 작업 폴더는 아래 원본·완성본 비교와 같은 폴더를 씁니다. 받은 유튜브 영상은 측정 뒤 지웁니다. 측정 시간은 영상 길이에 비례하며 CPU에서는 영상 1분에 수 분이 걸릴 수 있습니다.</small>
+    <button type="button" class="accent-button" data-action="reference-start">재기 시작</button>
+    <p data-reference-message aria-live="polite"></p></section>`;
+}
+
+export function referenceJobsHtml(jobs, styles, categories, escape = plain) {
+  if (!jobs.length) return '';
+  const names = [...new Set([...categories.map(item => item.name), ...styles.map(style => style.category)])];
+  return `<section class="panel reference-jobs"><h3>완성 영상 배우기 작업</h3>${jobs.map(job => {
+    const result = job.result || {};
+    const head = `<p><b>${escape(job.input)}</b> · ${STATUS[job.status] || escape(job.status)}${result.stage && job.status === 'RUNNING' ? ` · ${escape(result.stage)}` : ''}</p>`;
+    const error = job.error ? `<p class="modal-error">${escape(job.error)}</p>` : '';
+    const buttons = job.status === 'RUNNING' || job.status === 'QUEUED'
+      ? (job.execution_owner === 'this_instance' ? `<button type="button" data-reference-cancel="${escape(job.job_id)}">중지</button>` : '')
+      : `<button type="button" data-reference-delete="${escape(job.job_id)}">목록에서 지우기</button>`;
+    if (job.status !== 'REVIEW_PENDING') return `<div class="reference-job" data-reference-job="${escape(job.job_id)}">${head}${error}${buttons}</div>`;
+    const parts = PARTS.filter(([part]) => result[part] !== undefined && result[part] !== null).map(([part, label]) =>
+      `<label class="reference-part"><input type="checkbox" data-reference-part="${part}" checked> <b>${label}</b> — ${escape(TEXTS[part](result[part]))}</label>`).join('');
+    const limits = (result.limitations || []).length ? `<details><summary>측정의 한계</summary><ul>${result.limitations.map(item => `<li>${escape(item)}</li>`).join('')}</ul></details>` : '';
+    return `<div class="reference-job" data-reference-job="${escape(job.job_id)}">${head}
+      <p>영상 ${number(result.video?.duration_sec, 0)}초, ${escape(result.video?.width)}×${escape(result.video?.height)} · 측정 ${number(result.timings?.total_sec, 0)}초 걸림</p>
+      ${parts}${limits}
+      <label>넣을 편집법<select data-reference-style><option value="">새 편집법 만들기</option>${styles.map(style => `<option value="${escape(style.style_id)}">${escape(style.category)} / ${escape(style.name)}에 추가</option>`).join('')}</select></label>
+      <label>새 편집법 이름<input data-reference-name placeholder="예: ○○님 편집"></label>
+      <label>카테고리<input data-reference-category list="reference-categories" placeholder="예: 게임 / 브이로그"></label>
+      <datalist id="reference-categories">${names.map(name => `<option value="${escape(name)}">`).join('')}</datalist>
+      <button type="button" class="accent-button" data-reference-approve="${escape(job.job_id)}">고른 항목을 편집법에 넣기</button>${buttons}</div>`;
+  }).join('')}</section>`;
+}
+
+export function referenceOptions(root) {
+  const value = selector => root.querySelector(selector);
+  const track = Number(value('[data-reference-track]')?.value ?? 0);
+  const rate = Number(value('[data-reference-rate]')?.value ?? 2);
+  if (!Number.isInteger(track) || track < 0) throw Error('소리 트랙 번호는 0 이상의 정수로 입력하세요.');
+  if (!(rate >= 0.5 && rate <= 5)) throw Error('자막 읽는 간격은 초당 0.5~5장으로 입력하세요.');
+  return {audio_track_index: track, caption_sample_fps: rate, read_captions: Boolean(value('[data-reference-read]')?.checked),
+    allow_text_model_download: Boolean(value('[data-reference-text-download]')?.checked),
+    use_sound_model: Boolean(value('[data-reference-sound]')?.checked),
+    allow_sound_model_download: Boolean(value('[data-reference-sound-download]')?.checked)};
+}
+
+export function approvalPayload(box) {
+  const parts = [...box.querySelectorAll('[data-reference-part]')].filter(input => input.checked).map(input => input.dataset.referencePart);
+  if (!parts.length) throw Error('편집법에 넣을 항목을 하나 이상 고르세요.');
+  const styleId = box.querySelector('[data-reference-style]')?.value;
+  if (styleId) return {target: {style_id: styleId}, parts};
+  const name = box.querySelector('[data-reference-name]')?.value.trim();
+  const category = box.querySelector('[data-reference-category]')?.value.trim();
+  if (!name || !category) throw Error('새 편집법의 이름과 카테고리를 입력하세요.');
+  return {target: {name, category}, parts};
+}
+
+export function bindReferenceLearning(root, api, {state, workspace, pickFile, refresh, notify}) {
+  const section = root.querySelector('.reference-learning');
+  if (section) {
+    const message = section.querySelector('[data-reference-message]');
+    const kind = section.querySelector('[data-reference-kind]');
+    const video = section.querySelector('[data-reference-video]');
+    if (kind) kind.onchange = async () => { state.kind = kind.value; state.value = ''; await refresh(); };
+    if (video) video.oninput = () => { state.value = video.value; };
+    const file = section.querySelector('[data-action="reference-file"]');
+    if (file) file.onclick = async () => { const path = await pickFile(); if (path) { state.value = path; video.value = path; } };
+    const start = section.querySelector('[data-action="reference-start"]');
+    if (start) start.onclick = async () => {
+      try {
+        if (!video.value.trim()) throw Error(state.kind === 'local' ? '영상 파일을 선택하세요.' : '유튜브 영상 링크를 입력하세요.');
+        const options = {...referenceOptions(section), workspace_directory: workspace() || ''};
+        await api.startReferenceLearning(video.value.trim(), options);
+        notify('완성 영상 재기를 시작했습니다. 진행 상황은 아래 작업 목록에서 볼 수 있습니다.');
+        await refresh();
+      } catch (error) { message.textContent = error.message; }
+    };
+  }
+  root.querySelectorAll('[data-reference-cancel]').forEach(button => button.onclick = async () => {
+    try { await api.cancelReferenceLearning(button.dataset.referenceCancel); await refresh(); } catch (error) { notify(error.message); }
+  });
+  root.querySelectorAll('[data-reference-delete]').forEach(button => button.onclick = async () => {
+    try { await api.deleteReferenceLearning(button.dataset.referenceDelete); await refresh(); } catch (error) { notify(error.message); }
+  });
+  root.querySelectorAll('[data-reference-approve]').forEach(button => button.onclick = async () => {
+    try {
+      const payload = approvalPayload(button.closest('[data-reference-job]'));
+      const style = await api.approveReferenceLearning(button.dataset.referenceApprove, payload);
+      notify(`'${style.category} / ${style.name}' 편집법에 넣었습니다.`);
+      await refresh();
+    } catch (error) { notify(error.message); }
+  });
+}

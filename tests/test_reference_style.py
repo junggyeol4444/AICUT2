@@ -1,0 +1,341 @@
+"""Measuring cuts, captions and sound effects of one finished video (C2)."""
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+from backend import reference_style as rs
+from backend.database import Database
+from backend.editing_styles import list_styles, save_style
+
+
+def scene(seed, height=90, width=160):
+    """A textured gray picture with large shapes, so shifted or enlarged copies stay recognizable."""
+    random = np.random.RandomState(seed)
+    small = random.randint(0, 256, (height // 10 + 1, width // 10 + 1)).astype(np.float32)
+    picture = rs.resize(small, height, width)          # smooth shapes, like a real picture
+    picture += random.randint(-3, 4, (height, width))
+    return np.clip(picture, 0, 255).astype(np.uint8)
+
+
+def enlarge(frame, scale, center=(0.5, 0.5)):
+    height, width = frame.shape
+    crop_height, crop_width = int(round(height / scale)), int(round(width / scale))
+    top = int(round(center[1] * height - crop_height / 2))
+    left = int(round(center[0] * width - crop_width / 2))
+    return np.clip(rs.resize(frame[top:top + crop_height, left:left + crop_width], height, width), 0, 255).astype(np.uint8)
+
+
+def moving(frame, step):
+    """The same picture with a subject drifting one pixel per frame and a little sensor noise."""
+    picture = frame.astype(np.int16)
+    subject = scene(9)[20:70, 30:80].astype(np.int16)
+    left = 20 + step
+    picture[20:70, left:left + 50] = subject
+    noise = np.random.RandomState(step).randint(-1, 2, picture.shape)
+    return np.clip(picture + noise, 0, 255).astype(np.uint8)
+
+
+class CutTests(unittest.TestCase):
+    def run_frames(self, frames, fps=30):
+        detector = rs.CutDetector(fps)
+        for frame in frames:
+            detector.push(frame)
+        return detector.finish()
+
+    def test_hard_jump_and_zoom_cuts(self):
+        first, second = scene(1), scene(2)
+        frames = [moving(first, i) for i in range(45)] + [moving(second, i) for i in range(45)]
+        frames += [moving(second, 55 + i) for i in range(30)]                           # the subject jumps ahead: jump cut
+        base = moving(second, 85)
+        frames += [enlarge(base, 1.3, (0.55, 0.5)) for _ in range(45)]                   # enlarged: punch-in
+        frames += [base for _ in range(45)]                                              # back: punch-out
+        result = self.run_frames(frames)
+        cuts = [(round(cut['time_sec'], 2), cut['kind']) for cut in result['cuts']]
+        self.assertEqual([kind for _, kind in cuts], ['hard', 'jump', 'punch_in', 'punch_out'])
+        self.assertEqual([time for time, _ in cuts], [1.5, 3.0, 4.0, 5.5])
+        self.assertAlmostEqual(result['cuts'][2]['zoom'], 1.3)
+        summary = rs.shot_summary(result['cuts'], result['gradual'], 7.0)
+        self.assertEqual(summary['shots'], 5)
+        self.assertEqual(summary['kinds'], {'hard': 1, 'jump': 1, 'punch_in': 1, 'punch_out': 1})
+
+    def test_repeated_frames_flash_fade_and_dissolve(self):
+        first, second = scene(3), scene(4)
+        # 12 fps footage in a 30 fps file (each picture repeated 2-3 times): its picture changes are motion, not cuts.
+        pictures = [moving(first, step) for step in range(80)]
+        repeated = [pictures[i * 12 // 30] for i in range(90)]
+        self.assertEqual(self.run_frames(repeated)['cuts'], [])
+        flash = [first] * 30 + [np.full_like(first, 255)] * 2 + [first] * 30
+        result = self.run_frames(flash)
+        self.assertEqual(result['cuts'], [])
+        self.assertEqual([item['kind'] for item in result['flashes']], ['flash'])
+        fade = [first] * 30 + [(first * (1 - k / 10)).astype(np.uint8) for k in range(1, 11)] + [np.zeros_like(first)] * 3
+        fade += [(second * (k / 10)).astype(np.uint8) for k in range(1, 11)] + [second] * 30
+        result = self.run_frames(fade)
+        self.assertEqual([item['kind'] for item in result['gradual']], ['fade_black'])
+        self.assertEqual(result['cuts'], [])
+        blend = [first] * 30 + [(first * (1 - k / 20) + second * (k / 20)).astype(np.uint8) for k in range(1, 20)] + [second] * 30
+        result = self.run_frames(blend)
+        self.assertEqual([item['kind'] for item in result['gradual']], ['dissolve'])
+        self.assertTrue(0.9 <= result['gradual'][0]['time_sec'] <= 1.8)
+
+
+class ReadingTests(unittest.TestCase):
+    def test_boxes_decoding_lines_and_blocks(self):
+        mask = np.zeros((20, 40), bool)
+        mask[2:6, 2:10] = True
+        mask[6:8, 10:12] = True      # touches diagonally: one component
+        mask[12:16, 20:30] = True
+        self.assertEqual(sorted(rs.components(mask)), [(2, 2, 12, 8), (20, 12, 30, 16)])
+        probability = np.zeros((32, 64), np.float32)
+        probability[10:16, 8:40] = 0.9
+        box = rs.text_boxes(probability, 2.0, 2.0)[0]
+        self.assertLess(box[0], 16)
+        self.assertGreater(box[2], 80)
+        characters = ['blank', '가', '나', ' ']
+        steps = np.zeros((8, 4), np.float32)
+        for step, index in enumerate([1, 1, 0, 1, 0, 2, 2, 0]):
+            steps[step, index] = 0.9
+        decoded = rs.ctc_decode(steps, characters, left=100, width=80, input_width=320)
+        self.assertEqual(decoded['text'], '가가나')
+        self.assertLess(decoded['chars'][0]['x'], decoded['chars'][2]['x'])
+        pieces = [{'box': [100, 900, 300, 960], 'text': '이건', 'score': .9, 'chars': []},
+                  {'box': [320, 902, 420, 958], 'text': '진짜', 'score': .95, 'chars': []},
+                  {'box': [100, 965, 400, 1020], 'text': '둘째 줄', 'score': .9, 'chars': []},
+                  {'box': [800, 50, 900, 90], 'text': '로고', 'score': .9, 'chars': []}]
+        blocks = rs.text_blocks(rs.text_lines(pieces))
+        self.assertEqual(sorted(block['text'] for block in blocks), ['로고', '이건 진짜\n둘째 줄'])
+
+    def test_caption_tracking_and_timing(self):
+        tracker = rs.CaptionTracker(0.5)
+        caption = {'box': [100, 900, 500, 960], 'text': '안녕하세요', 'score': .9, 'lines': []}
+        other = {'box': [100, 900, 500, 960], 'text': '다음 자막', 'score': .9, 'lines': []}
+        for time_sec, blocks in ((0.0, []), (0.5, [caption]), (1.0, [caption]), (1.5, []), (2.0, [caption]),
+                                 (2.5, [other]), (3.0, [other]), (3.5, [])):
+            tracker.add(time_sec, blocks)
+        tracks = tracker.finish()
+        self.assertEqual([(track['text'], track['start_sec'], track['end_sec']) for track in tracks],
+                         [('안녕하세요', 0.25, 2.25), ('다음 자막', 2.25, 3.25)])
+        # Change in the caption's region: the previous caption leaving at 0.30 s and this one appearing at 0.40 s.
+        values = np.zeros(120)
+        values[9], values[12] = 8.0, 9.0
+        track = {'first_sec': 0.5, 'last_sec': 1.0, 'start_sec': 0.25, 'end_sec': 1.25}
+        values[36] = 7.0
+        rs.refine_caption_times([track], [values], 30, 0.5)
+        self.assertEqual((track['start_sec'], track['end_sec']), (0.4, 1.2))
+
+
+def draw_caption(background, letters, *, fill, border, outline=3, box=False, emphasis=None):
+    """Bars standing in for letters: a fill with an outline (or a box behind), some in another color."""
+    image = background.copy()
+    if box:
+        image[20:60, 10:290] = border
+    chars = []
+    for index in range(letters):
+        x0 = 20 + index * 26
+        color = emphasis[1] if emphasis and index in emphasis[0] else fill
+        if not box:
+            image[25 - outline:55 + outline, x0 - outline:x0 + 6 + outline] = border
+            image[25 - outline:31 + outline, x0 - outline:x0 + 20 + outline] = border
+        image[25:55, x0:x0 + 6] = color
+        image[25:31, x0:x0 + 20] = color
+        chars.append({'char': '가', 'x': x0 + 10})
+    return image, [{'box': [12, 18, 20 + letters * 26, 62], 'chars': chars}]
+
+
+class LookTests(unittest.TestCase):
+    def setUp(self):
+        random = np.random.RandomState(5)
+        self.background = np.clip(np.kron(random.randint(40, 200, (8, 30, 3)), np.ones((10, 10, 1))), 0, 255).astype(np.uint8)
+
+    def test_outline_box_plain_and_emphasis(self):
+        image, lines = draw_caption(self.background, 10, fill=(255, 255, 255), border=(0, 0, 0), outline=3,
+                                    emphasis=({3, 4}, (255, 255, 0)))
+        look = rs.caption_look(image, lines, 1080)
+        self.assertEqual((look['kind'], look['fill_color'], look['outline_color']), ('outline', '#FFFFFF', '#000000'))
+        self.assertIn(look['outline_px'], (2, 3, 4))
+        self.assertEqual(look['glyph_height_px'], 30)
+        self.assertEqual([word['color'] for word in look['emphasis']], ['#FFFF00'])
+        self.assertEqual(len(look['emphasis'][0]['text']), 2)
+        image, lines = draw_caption(self.background, 10, fill=(0, 0, 0), border=(255, 255, 255), box=True)
+        look = rs.caption_look(image, lines, 1080)
+        self.assertEqual((look['kind'], look['fill_color'], look['box_color']), ('box', '#000000', '#FFFFFF'))
+        plain = self.background.copy()
+        plain[:, :] = (120, 120, 120)
+        image, lines = draw_caption(plain, 10, fill=(255, 255, 255), border=(120, 120, 120), outline=0)
+        self.assertEqual(rs.caption_look(image, lines, 1080)['kind'], 'plain')
+
+
+class SoundTests(unittest.TestCase):
+    def test_effects_stand_above_the_surrounding_loudness(self):
+        random = np.random.RandomState(7)
+        samples = (random.randn(rs.SOUND_RATE * 12) * 0.02).astype(np.float32)
+        # Speech-like bursts at the bed's own loudness and two clearly louder effects.
+        for start in np.arange(0.3, 11.5, 0.45):
+            index = int(start * rs.SOUND_RATE)
+            samples[index:index + 2400] += (random.randn(2400) * 0.05).astype(np.float32)
+        for start in (3.0, 8.0):
+            index = int(start * rs.SOUND_RATE)
+            tone = np.sin(2 * np.pi * 1500 * np.arange(4800) / rs.SOUND_RATE) * np.exp(-np.arange(4800) / 1500)
+            samples[index:index + 4800] += (0.6 * tone).astype(np.float32)
+        flux, level = rs.onset_strength(samples)
+        candidates = rs.effect_candidates(rs.find_onsets(flux, level))
+        self.assertEqual(len(candidates), 2)
+        for candidate, expected in zip(candidates, (3.0, 8.0)):
+            self.assertLessEqual(abs(candidate['time_sec'] - expected), 0.1)
+        effects = rs.sound_effects(candidates, [[{'key': 'ding', 'score': 5}], None], [], [3.05], [8.1])
+        self.assertEqual([(e['kind'], e['at_cut'], e['at_caption']) for e in effects],
+                         [('ding', True, False), ('unknown', False, True)])
+        summary = rs.effect_summary(effects, 60)
+        self.assertEqual((summary['count'], summary['at_cut_share'], summary['kinds']['띠링(종·알림)']), (2, 0.5, 1))
+
+
+class SummaryTests(unittest.TestCase):
+    def test_captions_speech_and_pauses(self):
+        transcript = [{'start_sec': 0.0, 'end_sec': 3.0, 'text': '안녕하세요 반갑습니다', 'words': [
+            {'start_sec': 0.5, 'end_sec': 1.2, 'text': '안녕하세요'}, {'start_sec': 1.4, 'end_sec': 2.0, 'text': '반갑습니다'}]}]
+        look = {'kind': 'outline', 'fill_color': '#FEFEFE', 'outline_color': '#010101', 'outline_px': 3,
+                'glyph_height_ratio': 0.04, 'emphasis': [{'text': '반갑', 'color': '#FFFF02'}]}
+        tracks = [{'start_sec': 0.6, 'end_sec': 2.2, 'text': '안녕하세요 반갑습니다', 'box': [400, 960, 1500, 1020], 'look': look},
+                  {'start_sec': 5.0, 'end_sec': 6.0, 'text': '헉!', 'box': [900, 60, 1000, 120], 'look': None},
+                  {'start_sec': 0.0, 'end_sec': 60.0, 'text': '채널 로고', 'box': [1700, 10, 1900, 50], 'look': None}]
+        summary = rs.caption_summary(tracks, 60, 1920, 1080, transcript)
+        said = summary['speech_captions']
+        self.assertEqual((said['count'], said['band'], said['look']['fill_color'], said['emphasis']['colors']),
+                         (1, 'bottom', '#FFFFFF', {'#FFFF00': 1}))
+        self.assertEqual(said['start_after_speech_sec']['median'], 0.1)
+        self.assertEqual(summary['other_captions']['band'], 'top')
+        self.assertEqual(summary['fixed_text'][0]['text'], '채널 로고')
+        speech = rs.speech_summary(transcript, [1.3, 1.0])
+        self.assertEqual((speech['pause_sec']['median'], speech['cuts_inside_words_share']), (0.2, 0.5))
+
+
+WORKER = '''import json, sys
+from pathlib import Path
+args = sys.argv
+request = json.loads(Path(args[args.index('--request') + 1]).read_text(encoding='utf-8'))
+Path(args[args.index('--progress') + 1]).write_text('자막 읽는 중 50%', encoding='utf-8')
+result = {'version': 1, 'video': {'duration_sec': request['duration_sec'], 'width': request['width'], 'height': request['height']},
+          'cuts': {'shots': 3, 'cuts_per_minute': 12.0, 'shot_length_sec': {'median': 4.0}, 'kinds': {'hard': 2},
+                   'per_minute': {'hard': 12.0}, 'punch_in_zoom': None, 'events': [], 'gradual': [], 'flashes': []},
+          'captions': {'speech_captions': None, 'other_captions': {'count': 1}, 'fixed_text': [], 'events': [],
+                       'transcript_available': False},
+          'speech': None, 'sound_effects': {'count': 0, 'events': [], 'sudden_sounds': 2},
+          'limitations': ['측정 한계'], 'timings': {'total_sec': 1.0},
+          'seen': {'ocr': request['ocr'], 'sound': request['sound'], 'has_audio': request['has_audio']}}
+Path(args[args.index('--output') + 1]).write_text(json.dumps(result), encoding='utf-8')
+'''
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        root = Path(self.folder.name)
+        self.video = root / 'finished.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=gray:s=320x180:r=10:d=1',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-shortest', '-c:v', 'libx264',
+                        '-c:a', 'aac', str(self.video)], check=True)
+        (root / 'worker.py').write_text(WORKER, encoding='utf-8')
+        (root / 'models').mkdir()
+        (root / 'settings.json').write_text(json.dumps({'python_executable': sys.executable,
+                                                        'model_download_directory': str(root / 'models')}), encoding='utf-8')
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def wait(self, manager, job_id):
+        for _ in range(200):
+            job = next(job for job in manager.list() if job['job_id'] == job_id)
+            if job['status'] not in ('QUEUED', 'RUNNING'):
+                return job
+            time.sleep(0.05)
+        self.fail('job did not finish')
+
+    def test_measure_review_and_save_into_styles(self):
+        from backend.environment import SettingsStore
+        from backend import reference_style_jobs as jobs
+        root = Path(self.folder.name)
+        database = Database(root / 'a.db')
+        manager = jobs.ReferenceStyleManager(database, SettingsStore(root / 'settings.json'))
+        try:
+            with self.assertRaises(ValueError):
+                manager.start('https://www.youtube.com/playlist?list=x')
+            with self.assertRaises(ValueError):
+                manager.start(str(self.video), {'caption_sample_fps': 9})
+            with patch.object(jobs, 'WORKER', root / 'worker.py'):
+                job_id = manager.start(str(self.video), {'allow_text_model_download': True, 'use_sound_model': False})['job_id']
+                job = self.wait(manager, job_id)
+            self.assertEqual(job['status'], 'REVIEW_PENDING', job['error'])
+            result = job['result']
+            self.assertEqual(result['source'], {'kind': 'local', 'value': 'finished.mp4'})
+            self.assertEqual((result['seen']['ocr']['allow_download'], result['seen']['sound']['enabled'],
+                              result['seen']['has_audio']), (True, False, True))
+            self.assertEqual(result['video']['width'], 320)
+            with self.assertRaises(ValueError):
+                manager.approve(job_id, {'name': '○○님'}, ['cuts'])
+            style = manager.approve(job_id, {'name': '○○님', 'category': '마크 상황극'}, ['cuts', 'captions'])
+            entry = style['reference_learning'][0]
+            self.assertEqual(sorted(entry['parts']), ['captions', 'cuts'])
+            self.assertNotIn('events', entry['parts']['cuts'])
+            self.assertEqual(entry['parts']['cuts']['cuts_per_minute'], 12.0)
+            self.assertIn('마크 상황극', [item['name'] for item in database.content_categories()])
+            with self.assertRaises(ValueError):
+                manager.approve(job_id, {'style_id': style['style_id']}, ['cuts'])
+            with patch.object(jobs, 'WORKER', root / 'worker.py'):
+                second = manager.start(str(self.video))['job_id']
+                self.wait(manager, second)
+            again = manager.approve(second, {'style_id': style['style_id']}, ['sound_effects'])
+            self.assertEqual(len(again['reference_learning']), 2)
+            self.assertEqual(len(list_styles(database)), 1)
+            self.assertEqual(manager.remove(job_id), {'deleted': True, 'job_id': job_id})
+            self.assertFalse(any(path.name == 'downloads' for path in root.rglob('downloads')))
+        finally:
+            manager.shutdown()
+
+    def test_api_routes(self):
+        from backend.server import create_runtime, create_server
+        root = Path(self.folder.name)
+        runtime = create_runtime({'AICUT_DB': str(root / 'b.db'), 'AICUT_API_KEY': 'k',
+                                  'AICUT_SETTINGS_FILE': str(root / 'settings.json')})
+        server = create_server('127.0.0.1', 0, runtime)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+
+        def call(path, body=None):
+            request = Request(f'http://127.0.0.1:{server.server_port}/api{path}', method='GET' if body is None else 'POST',
+                              data=json.dumps(body).encode() if body is not None else None,
+                              headers={'Content-Type': 'application/json', 'Authorization': 'Bearer k'})
+            try:
+                with urlopen(request) as response:
+                    return json.load(response)
+            except HTTPError as error:
+                return {'status': error.code, **json.load(error)}
+        try:
+            self.assertEqual(call('/learning/reference-video'), [])
+            self.assertEqual(call('/learning/reference-video', {'video': 'ftp://x'})['status'], 400)
+            from backend import reference_style_jobs as jobs
+            with patch.object(jobs, 'WORKER', root / 'worker.py'):
+                job_id = call('/learning/reference-video', {'video': str(self.video), 'options': {}})['job_id']
+                self.wait(runtime.reference_style, job_id)
+            style = call(f'/learning/reference-video/{job_id}/approve',
+                         {'target': {'name': '△△님', 'category': '게임'}, 'parts': ['cuts']})
+            self.assertEqual(style['category'], '게임')
+            self.assertEqual(call('/learning/reference-video')[0]['status'], 'APPROVED')
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+            runtime.shutdown()
+
+
+if __name__ == '__main__':
+    unittest.main()

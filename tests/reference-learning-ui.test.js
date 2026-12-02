@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { approvalPayload, bindReferenceLearning, captionsText, cutsText, effectsText, referenceFormHtml, referenceJobsHtml,
+  referenceOptions, speechText } from '../src/reference-learning.js';
+import { api } from '../src/api.js';
+
+const escape = value => String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
+
+const result = {
+  video: {duration_sec: 600, width: 1920, height: 1080}, timings: {total_sec: 420},
+  cuts: {cuts_per_minute: 14.2, shot_length_sec: {median: 3.1, p10: 0.8, p90: 9.4}, per_minute: {hard: 9, jump: 4.2, punch_in: 1},
+    punch_in_zoom: {median: 1.3}},
+  captions: {transcript_available: true, speech_covered_share: 0.92, fixed_text: [{text: '채널 로고'}],
+    speech_captions: {count: 120, per_minute: 12, band: 'bottom', bottom_margin: 0.07, glyph_height_ratio: 0.045,
+      characters: {median: 11}, duration_sec: {median: 2.4}, characters_per_sec: 4.6,
+      look: {kind: 'outline', fill_color: '#FFFFFF', outline_color: '#000000', outline_px: 4},
+      emphasis: {share: 0.25, colors: {'#FFFF00': 20}, examples: ['진짜', '대박']}, start_after_speech_sec: {median: 0.12}},
+    other_captions: {count: 8, per_minute: 0.8, band: 'top', bottom_margin: 0.8, glyph_height_ratio: 0.08, characters: {median: 3},
+      duration_sec: {median: 1.5}, characters_per_sec: 2, look: {kind: 'box', fill_color: '#000000', box_color: '#FFFF00'},
+      emphasis: {share: 0}}},
+  speech: {pause_sec: {median: 0.18, p90: 0.42}, long_pause_share: 0.04, cuts_inside_words_share: 0.1},
+  sound_effects: {count: 30, per_minute: 3, at_cut_share: 0.4, at_caption_share: 0.3, during_speech_share: 0.5,
+    kinds: {'휘익(바람 가르는 소리)': 12}, sudden_sounds: 400},
+  limitations: ['<한계>'],
+};
+
+test('measured numbers read as Korean sentences', () => {
+  assert.match(cutsText(result.cuts), /컷 14\.2회\/분, 장면 길이 중간 3\.1초/);
+  assert.match(cutsText(result.cuts), /점프 컷 4\.2회\/분, 확대 컷 1회\/분\. 확대 컷 배율 중간 1\.3배/);
+  const captions = captionsText(result.captions);
+  assert.match(captions, /말 자막: 120개 \(12개\/분\), 화면 아래쪽 \(아래 여백 7%\), 글자 높이 화면의 4\.5%/);
+  assert.match(captions, /#FFFFFF 글자에 #000000 테두리 4px\. 강조 단어가 있는 자막 25% \(색 #FFFF00; 예: 진짜, 대박\)\. 말보다 0\.12초 늦게 나옴/);
+  assert.match(captions, /그 밖의 자막: 8개 .* #000000 글자에 #FFFF00 상자/);
+  assert.match(captions, /계속 떠 있는 글자\(로고 등\): 채널 로고/);
+  assert.match(speechText(result.speech), /말 사이 공백 중간 0\.18초 .* 0\.5초 넘는 공백 4%\. 컷 가운데 말하는 도중에 자른 비율 10%/);
+  assert.match(effectsText(result.sound_effects), /효과음 30개 \(3개\/분\): 컷에 맞춘 것 40%, 자막이 나올 때 30%, 말하는 도중 50%\. 비슷한 소리\(모델 추정\): 휘익/);
+  assert.match(effectsText({count: 0, sudden_sounds: 5}), /효과음으로 보이는 소리가 없었습니다 \(갑자기 커진 소리 5곳 중\)/);
+  assert.match(speechText(null), /재지 않았습니다/);
+});
+
+test('form, jobs and review render with escaping and the review lists only measured parts', () => {
+  assert.match(referenceFormHtml({kind: 'youtube'}), /유튜브 링크/);
+  assert.match(referenceFormHtml({kind: 'local', value: 'C:\\a.mp4'}), /data-action="reference-file"/);
+  const jobs = [{job_id: 'j1', input: 'https://www.youtube.com/watch?v=abcdefghijk', status: 'REVIEW_PENDING', result: {...result, speech: null}},
+    {job_id: 'j2', input: '<b>', status: 'RUNNING', result: {stage: '자막 읽는 중 40%'}, execution_owner: 'this_instance'},
+    {job_id: 'j3', input: 'x.mp4', status: 'FAILED', error: '모델 없음', result: {}}];
+  const html = referenceJobsHtml(jobs, [{style_id: 's1', name: '○○님', category: '게임'}], [{name: '요리'}], escape);
+  assert.match(html, /data-reference-part="cuts" checked/);
+  assert.doesNotMatch(html, /data-reference-part="speech"/);
+  assert.match(html, /&lt;한계>/);
+  assert.match(html, /게임 \/ ○○님에 추가/);
+  assert.match(html, /<option value="요리">/);
+  assert.match(html, /&lt;b><\/b> · 재는 중 · 자막 읽는 중 40%/);
+  assert.match(html, /data-reference-cancel="j2"/);
+  assert.match(html, /모델 없음/);
+  assert.equal(referenceJobsHtml([], [], []), '');
+  for (const name of ['referenceLearningJobs', 'startReferenceLearning', 'cancelReferenceLearning', 'approveReferenceLearning',
+    'deleteReferenceLearning']) assert.equal(typeof api[name], 'function', name);
+});
+
+const field = values => ({querySelector: selector => {
+  const key = selector.match(/\[([^\]]+)\]/)[1];
+  return key in values ? values[key] : null;
+}, querySelectorAll: selector => values[selector] || []});
+
+test('options and approval payload check what the user entered', () => {
+  const form = field({'data-reference-track': {value: '1'}, 'data-reference-rate': {value: '2.5'}, 'data-reference-read': {checked: true},
+    'data-reference-text-download': {checked: true}, 'data-reference-sound': {checked: false}, 'data-reference-sound-download': {checked: false}});
+  assert.deepEqual(referenceOptions(form), {audio_track_index: 1, caption_sample_fps: 2.5, read_captions: true,
+    allow_text_model_download: true, use_sound_model: false, allow_sound_model_download: false});
+  assert.throws(() => referenceOptions(field({'data-reference-track': {value: '-1'}})), /0 이상/);
+  assert.throws(() => referenceOptions(field({'data-reference-rate': {value: '9'}})), /0\.5~5/);
+  const parts = [{checked: true, dataset: {referencePart: 'cuts'}}, {checked: false, dataset: {referencePart: 'speech'}}];
+  assert.deepEqual(approvalPayload(field({'[data-reference-part]': parts, 'data-reference-style': {value: 's1'}})),
+    {target: {style_id: 's1'}, parts: ['cuts']});
+  assert.deepEqual(approvalPayload(field({'[data-reference-part]': parts, 'data-reference-style': {value: ''},
+    'data-reference-name': {value: ' ○○님 '}, 'data-reference-category': {value: '게임'}})), {target: {name: '○○님', category: '게임'}, parts: ['cuts']});
+  assert.throws(() => approvalPayload(field({'[data-reference-part]': parts, 'data-reference-style': {value: ''}})), /이름과 카테고리/);
+  assert.throws(() => approvalPayload(field({'[data-reference-part]': []})), /하나 이상/);
+});
+
+test('buttons start, approve and cancel through the API', async () => {
+  const calls = [];
+  const notes = [];
+  const message = {textContent: ''};
+  const video = {value: ' https://youtu.be/abcdefghijk '};
+  const start = {};
+  const section = {querySelector: selector => ({'[data-reference-message]': message, '[data-reference-kind]': null,
+    '[data-reference-video]': video, '[data-action="reference-file"]': null, '[data-action="reference-start"]': start,
+    '[data-reference-track]': {value: '0'}, '[data-reference-rate]': {value: '2'}, '[data-reference-read]': {checked: true},
+    '[data-reference-text-download]': {checked: false}, '[data-reference-sound]': {checked: true},
+    '[data-reference-sound-download]': {checked: false}})[selector] ?? null};
+  const box = field({'[data-reference-part]': [{checked: true, dataset: {referencePart: 'captions'}}], 'data-reference-style': {value: 's1'}});
+  const approve = {dataset: {referenceApprove: 'j1'}, closest: () => box};
+  const cancel = {dataset: {referenceCancel: 'j2'}};
+  const root = {querySelector: selector => selector === '.reference-learning' ? section : null,
+    querySelectorAll: selector => ({'[data-reference-approve]': [approve], '[data-reference-cancel]': [cancel], '[data-reference-delete]': []})[selector] || []};
+  const fakeApi = {
+    startReferenceLearning: async (input, options) => { calls.push(['start', input, options]); return {job_id: 'j9'}; },
+    approveReferenceLearning: async (id, payload) => { calls.push(['approve', id, payload]); return {name: '○○님', category: '게임'}; },
+    cancelReferenceLearning: async id => { calls.push(['cancel', id]); return {}; }};
+  let refreshed = 0;
+  bindReferenceLearning(root, fakeApi, {state: {kind: 'youtube'}, workspace: () => 'D:\\work', pickFile: async () => null,
+    refresh: async () => { refreshed += 1; }, notify: text => notes.push(text)});
+  await start.onclick();
+  assert.deepEqual(calls[0], ['start', 'https://youtu.be/abcdefghijk', {audio_track_index: 0, caption_sample_fps: 2, read_captions: true,
+    allow_text_model_download: false, use_sound_model: true, allow_sound_model_download: false, workspace_directory: 'D:\\work'}]);
+  await approve.onclick();
+  assert.deepEqual(calls[1], ['approve', 'j1', {target: {style_id: 's1'}, parts: ['captions']}]);
+  assert.match(notes.at(-1), /'게임 \/ ○○님' 편집법에 넣었습니다/);
+  await cancel.onclick();
+  assert.deepEqual(calls[2], ['cancel', 'j2']);
+  assert.equal(refreshed, 3);
+  video.value = '';
+  await start.onclick();
+  assert.match(message.textContent, /유튜브 영상 링크를 입력/);
+});
