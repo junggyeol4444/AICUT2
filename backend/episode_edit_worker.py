@@ -8,9 +8,11 @@ from pathlib import Path
 try:
     from .local_ai import (refine_story, review_edited_story, build_manifest, apply_editing_style,
                            _source_span_bounds, connect_mixed_visual_candidates, plan_mixed_sequence, chat, source_frame_rate)
+    from . import pause_tightening
 except ImportError:
     from local_ai import (refine_story, review_edited_story, build_manifest, apply_editing_style,
                           _source_span_bounds, connect_mixed_visual_candidates, plan_mixed_sequence, chat, source_frame_rate)
+    import pause_tightening
 
 
 def candidate_context(transcript, cuts, *, replay_cuts=None):
@@ -384,6 +386,8 @@ is insufficient. Samples do not establish unseen motion or exact event boundarie
             'start_sec':material[int(item['id'])]['start_sec'],'end_sec':material[int(item['id'])]['end_sec']}
             for item in decisions], 'independent_review':review,
         'reference_visual_evidence':material}
+    pause_tightening.apply([episode], data.get('source_transcript') or data.get('transcript', []),
+                           data.get('editing_style'), data.get('activity_spans'))
     apply_editing_style(model,{'episodes':[episode]},data.get('transcript', []),
                         data.get('editing_style'),data.get('reviewed_editing_examples', []),source_frame_rate(data))
     return {'decision':'EDITED','episode':episode}
@@ -512,6 +516,8 @@ def edit_candidate(data, model):
         for span in review.get('removed_ranges', [])
         for bounds in [_source_span_bounds(rows, span)])
     if not data.get('_defer_effect_planning'):
+        # A re-edit is a new cut list: shorten its long silent pauses like a new edit.
+        pause_tightening.apply([episode], rows, data.get('editing_style'), data.get('activity_spans'))
         apply_editing_style(model, {'episodes': [episode]}, rows, data.get('editing_style'), data.get('reviewed_editing_examples', []),source_frame_rate(data))
     return {'decision': 'EDITED', 'episode': episode}
 

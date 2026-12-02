@@ -35,6 +35,54 @@ class WorkerLogicTest(unittest.TestCase):
         self.assertIsNone(result[1]['focus'])
         self.assertEqual(result[1]['frames_with_person'], 0)
 
+    def test_a_box_that_stays_in_place_is_a_steady_subject_from_a_lower_score(self):
+        avatar = lambda score: (score, 0.70, 0.40, 0.95, 1.0)      # bottom-right overlay, slightly moving
+        moved = lambda score: (score, 0.71, 0.41, 0.95, 0.99)
+        rock = (0.72, 0.67, 0.0, 1.0, 1.0)                          # one-frame false person on the game
+        cuts = [[[avatar(0.45)], [moved(0.38)], []],
+                [[avatar(0.31), rock], [], []],
+                [[], [], []],
+                [[moved(0.52)], [avatar(0.29)], []],
+                [[(0.9, 0.1, 0.2, 0.3, 0.9)], [], []]]               # a confident person elsewhere
+        places = framing_worker.steady_places(cuts)
+        self.assertEqual(len(places), 1)
+        self.assertAlmostEqual(places[0][0], 0.52)
+        # The steady subject is accepted from 0.3 and preferred over a bigger one-off box.
+        chosen, steady = framing_worker.select_boxes(cuts[1], places, 0.7)
+        self.assertTrue(steady)
+        self.assertEqual(chosen, [[avatar(0.31)], [], []])
+        # Below 0.3 it is not taken; a cut without it uses the normal score.
+        self.assertEqual(framing_worker.select_boxes([[avatar(0.29)]], places, 0.7), ([[]], False))
+        chosen, steady = framing_worker.select_boxes(cuts[4], places, 0.7)
+        self.assertFalse(steady)
+        self.assertEqual(chosen[0], [(0.9, 0.1, 0.2, 0.3, 0.9)])
+
+    def test_steady_places_need_half_the_cuts_three_cuts_and_some_height(self):
+        box = (0.5, 0.4, 0.4, 0.6, 0.9)
+        self.assertEqual(framing_worker.steady_places([[[box]], [[box]]]), [])           # too few cuts
+        self.assertEqual(len(framing_worker.steady_places([[[box]]] * 3 + [[[]]] * 3)), 1)  # half of six
+        self.assertEqual(framing_worker.steady_places([[[box]]] * 3 + [[[]]] * 4), [])     # three of seven
+        icon = (0.6, 0.02, 0.02, 0.08, 0.10)                                               # small HUD icon
+        self.assertEqual(framing_worker.steady_places([[[icon]]] * 5), [])
+        weak = (0.25, 0.4, 0.4, 0.6, 0.9)
+        self.assertEqual(framing_worker.steady_places([[[weak]]] * 5), [])
+
+    def test_measure_detects_every_cut_before_choosing(self):
+        cuts = [{'index': index, 'start_sec': index * 10.0, 'end_sec': index * 10.0 + 4} for index in range(4)]
+        overlay = (0.35, 0.7, 0.5, 0.95, 1.0)
+
+        def detect(frames):
+            # The overlay is weak but always there; cut 3 also has a one-off strong box.
+            return [[overlay] + ([(0.75, 0.0, 0.0, 0.4, 1.0)] if frames[0] >= 30 else []) for _ in frames]
+        rows, places = framing_worker.measure_detail(cuts, lambda time: time, detect, 0.7)
+        self.assertEqual(len(places), 1)
+        self.assertTrue(all(row['steady_subject'] for row in rows))
+        self.assertTrue(all(row['focus']['x'] > 0.7 for row in rows))
+        # Without enough cuts for a steady place, only confident boxes count.
+        rows = framing_worker.measure(cuts[:2], lambda time: time, detect, 0.7)
+        self.assertEqual([row['focus'] for row in rows], [None, None])
+        self.assertEqual(framing_worker.DEFAULT_MIN_SCORE, 0.7)
+
     def test_model_is_never_downloaded_without_permission(self):
         with tempfile.TemporaryDirectory() as directory:
             name, options = framing_worker.model_source(directory, False)
@@ -92,6 +140,8 @@ class OptionsTest(unittest.TestCase):
             self.assertTrue(command[3].replace('\\', '/').endswith('/backend/framing_worker.py'))
             self.assertEqual(command[command.index('--min-score') + 1], '0.6')
             self.assertNotIn('--allow-download', command)
+            default = framing_options(settings, {'framing_detection': True})['framing_executable']
+            self.assertEqual(default[default.index('--min-score') + 1], '0.7')
             with self.assertRaises(ValueError):
                 framing_options(settings, {'framing_detection': True, 'framing_min_score': 1})
             with self.assertRaises(ValueError):

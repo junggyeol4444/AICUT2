@@ -25,7 +25,7 @@ try:
     from .learning_provenance import reviewed_fade_measurement
     from .sound_grounding import find_sound_support
     from .mixed_sound_grounding import record_mixed_sound_context
-    from . import content_types
+    from . import content_types, pause_tightening
 except ImportError:
     # Frozen desktop sidecar launches this worker as a standalone extracted file.
     from longform_transport import extract_longform_evidence, recheck_unquoted_longform_evidence, pack_longform_records
@@ -38,6 +38,7 @@ except ImportError:
     from sound_grounding import find_sound_support
     from mixed_sound_grounding import record_mixed_sound_context
     import content_types
+    import pause_tightening
 
 
 EDITING_EXAMPLE_GUIDANCE = '''Use editing examples only as user-reviewed style preferences, never as evidence about this source.
@@ -5731,6 +5732,8 @@ The later global planner decides the full video's topic and structure.'''
         for candidate in manifest['candidates']:
             if candidate['candidate_id'] in sound_support:
                 candidate['decision_reason'] += ' · 관련 대사나 화면을 찾았지만 최종 롱폼에 이 근거가 남았는지 확인되지 않았습니다.'
+    # Learned pause lengths are applied to the cuts before effects are planned against them.
+    pause_tightening.apply(manifest['episodes'], rows, data.get('editing_style'), data.get('activity_spans'))
     apply_editing_style(args.ollama_model, manifest, rows, data.get('editing_style'), data.get('reviewed_editing_examples', []),source_frame_rate(data),source_media_duration(data))
     Path(args.output).write_text(json.dumps(with_content(manifest), ensure_ascii=False, indent=2), encoding='utf-8')
 

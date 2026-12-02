@@ -12,6 +12,8 @@ set: the user's own rules, subtitle settings and effect settings always win.
   transition with the measured length, and the emphasis color.
 - Sound effects stay the user's own files; when the videos put many effects on cuts, the effect
   planner is also offered each cut's start as a place for one.
+- Pauses: long silent pauses in kept speech are shortened to the measured length
+  (backend/pause_tightening.py), unless the user wrote their own cut-tempo rule.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ DEFAULT_FONT = 'Malgun Gothic'
 REFERENCE_HEIGHT, REFERENCE_WIDTH = 1080, 1920
 MIN_USE_PER_MINUTE = 0.2       # a cut kind or transition used less often than this is not carried over
 EFFECTS_AT_CUT_SHARE = 0.15    # offer cut starts as sound-effect places when at least this share sat on cuts
+TEMPO_RULE = '학습한 컷 템포'
 
 
 def _median(values, digits=3):
@@ -73,6 +76,7 @@ def learned_profile(style):
     speech = [part['speech'] for part in parts if part.get('speech')]
     if speech:
         profile['speech'] = {'pause_sec': _median(_get(item, 'pause_sec', 'median') for item in speech),
+                             'pause_p90_sec': _median(_get(item, 'pause_sec', 'p90') for item in speech),
                              'long_pause_share': _median(item.get('long_pause_share') for item in speech),
                              'cuts_inside_words_share': _median(item.get('cuts_inside_words_share') for item in speech)}
     captions = [part['captions'] for part in parts if part.get('captions')]
@@ -194,7 +198,7 @@ def rules_from(profile):
             text += (f' 말 사이 공백은 중간 {_number(speech["pause_sec"], 2)}초로 줄인다'
                      f'(0.5초 넘는 공백은 {round((speech.get("long_pause_share") or 0) * 100)}%).')
         text += ' 말하는 도중에는 자르지 않는다.'
-        rules['학습한 컷 템포'] = text
+        rules[TEMPO_RULE] = text
         if (per_minute.get('punch_in') or 0) >= MIN_USE_PER_MINUTE:
             rules['학습한 확대 컷'] = (f'강조할 순간에 화면을 키운 컷을 분당 {_number(per_minute["punch_in"])}회 정도 쓴다'
                                    f'(배율 {_number(cuts.get("punch_in_zoom"), 2)}배).')
@@ -248,7 +252,21 @@ def apply(style):
         'videos': profile['videos'],
         'effects_at_cuts': (effects.get('at_cut_share') or 0) >= EFFECTS_AT_CUT_SHARE,
     }
+    pauses = learned_pauses(profile, style)
+    if pauses:
+        result['learned_from_videos']['pauses'] = pauses
     return result
+
+
+def learned_pauses(profile, style):
+    """Pause lengths an edit shortens long silences to (backend/pause_tightening.py), unless the
+    user wrote their own '학습한 컷 템포' rule."""
+    speech = (profile or {}).get('speech') or {}
+    own = ((style or {}).get('rules') or {}).get(TEMPO_RULE)
+    if speech.get('pause_sec') is None or (isinstance(own, str) and own.strip()):
+        return None
+    return {'median_sec': speech['pause_sec'],
+            **({'p90_sec': speech['pause_p90_sec']} if speech.get('pause_p90_sec') is not None else {})}
 
 
 def describe(style):
@@ -275,6 +293,15 @@ def describe(style):
         else:
             label = f'강조 색 {value["color"]}'
         lines.append(f'{label}: ' + ('직접 정한 값이 있어 쓰지 않음' if key in settings else '다음 편집에 씀'))
+    pauses = learned_pauses(profile, style)
+    if pauses:
+        from .pause_tightening import settings as pause_settings
+        chosen = pause_settings(pauses)
+        if chosen:
+            lines.append(f'말 사이 공백: {_number(chosen[1], 2)}초보다 긴 공백을 {_number(chosen[0], 2)}초로 실제로 줄입니다'
+                         '(공백 안에서 화면 변화·소리가 크게 바뀐 곳은 그대로 둠, 화면 변화·소리 크기 측정이 켜져 있어야 함).')
+    elif (profile.get('speech') or {}).get('pause_sec') is not None:
+        lines.append('말 사이 공백: 같은 이름의 직접 쓴 규칙이 있어 실제로 줄이지 않습니다.')
     if (profile.get('sound_effects') or {}).get('per_minute') and not settings.get('sound_effects'):
         lines.append('효과음: 이 편집법에 효과음 파일이 없어 넣지 못합니다. 편집법 수정에서 효과음 파일을 등록하세요.')
     if profile.get('other_captions'):

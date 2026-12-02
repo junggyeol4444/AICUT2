@@ -332,7 +332,8 @@ def framing_options(settings, requested):
     python = settings.get('python_executable') or shutil.which('python') or shutil.which('python3')
     if not python:
         raise ValueError('인물 위치 찾기에 사용할 Python을 설정하세요.')
-    score = requested.get('framing_min_score', 0.5)
+    from .framing_worker import DEFAULT_MIN_SCORE
+    score = requested.get('framing_min_score', DEFAULT_MIN_SCORE)
     if type(score) not in (int, float) or not math.isfinite(score) or not 0 < score < 1:
         raise ValueError('인물 검출 기준 점수는 0과 1 사이 숫자로 입력하세요.')
     ffmpeg = (str(Path(settings['ffmpeg_directory']) / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'))

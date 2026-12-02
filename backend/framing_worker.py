@@ -5,6 +5,14 @@ Frames are sampled inside each cut and a COCO ``person`` detector (default
 gives the cut's framing point, used to centre zooms and portrait crops. This is
 a position on screen, not an identification of who the person is. No model is
 downloaded without ``--allow-download``.
+
+A streamer's avatar or face cam stays in one place for the whole video, while the
+detector's mistakes on game pictures (rocks, trees, mascots) come and go. So a box
+that returns to about the same place in at least half of the measured cuts is a
+*steady subject*: it is accepted from a lower score and preferred over other boxes
+in the cuts where it is found. Every other box needs ``--min-score``. The values
+below were chosen from measurements on public test material (B8, 2026-12-02), not
+learned from the user's videos.
 """
 from __future__ import annotations
 
@@ -17,11 +25,20 @@ from pathlib import Path
 
 DEFAULT_MODEL = 'PekingU/rtdetr_r18vd_coco_o365'
 LOCAL_MODEL_FOLDER = 'rtdetr_r18vd_coco_o365'
-# The value used in the model's own detection example; not measured on broadcasts.
-DEFAULT_MIN_SCORE = 0.5
+# B8 measurements: game rocks/trees/mascots reached 0.72-0.91 only in single frames; 2D/3D anime avatars
+# and face cams in a fixed place mostly scored 0.3-0.95. Other boxes need DEFAULT_MIN_SCORE; a steady
+# subject (same place, IoU >= STEADY_IOU, in >= STEADY_SHARE of the cuts, at least STEADY_MIN_CUTS cuts,
+# at least STEADY_MIN_HEIGHT of the picture tall) is accepted from STEADY_MIN_SCORE.
+DEFAULT_MIN_SCORE = 0.7
+STEADY_MIN_SCORE = 0.3
+STEADY_SHARE = 0.5
+STEADY_MIN_CUTS = 3
+STEADY_IOU = 0.5
+STEADY_MIN_HEIGHT = 0.12
 SAMPLE_FRACTIONS = (0.25, 0.5, 0.75)
 LIMITATION = ('사람 형태를 찾는 모델의 위치 추정입니다. 누구인지 확인하지 않으며, 그림체 캐릭터·작은 페이스캠·'
-              '여러 사람이 있는 화면에서는 다른 대상을 고르거나 찾지 못할 수 있습니다.')
+              '여러 사람이 있는 화면에서는 다른 대상을 고르거나 찾지 못할 수 있습니다. 여러 컷에서 같은 자리에 '
+              '계속 잡히는 대상(아바타·페이스캠)을 우선하므로, 화면에 계속 떠 있는 다른 그림도 그렇게 잡힐 수 있습니다.')
 
 
 def model_source(model_directory, allow_download):
@@ -98,6 +115,48 @@ def detect_people(frames, processor, model, people, min_score, device='cpu'):
     return found
 
 
+def _iou(a, b):
+    width = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    height = max(0.0, min(a[4], b[4]) - max(a[2], b[2]))
+    inter = width * height
+    union = (a[3] - a[1]) * (a[4] - a[2]) + (b[3] - b[1]) * (b[4] - b[2]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def steady_places(per_cut):
+    """Boxes that come back to about the same place in many cuts (a streamer's avatar or face cam).
+
+    ``per_cut`` holds, for every measured cut, the boxes of each sampled frame. Boxes are grouped
+    greedily (strongest first) by overlap with a group's first box; a group seen in at least
+    ``STEADY_SHARE`` of the cuts (and ``STEADY_MIN_CUTS``) is a steady place, given by that first box.
+    """
+    if len(per_cut) < STEADY_MIN_CUTS:
+        return []
+    needed = max(STEADY_MIN_CUTS, math.ceil(STEADY_SHARE * len(per_cut)))
+    candidates = sorted(((box, index) for index, frames in enumerate(per_cut) for boxes in frames for box in boxes
+                         if box[0] >= STEADY_MIN_SCORE and box[4] - box[2] >= STEADY_MIN_HEIGHT),
+                        key=lambda item: -item[0][0])
+    groups = []
+    for box, index in candidates:
+        group = next((group for group in groups if _iou(group['box'], box) >= STEADY_IOU), None)
+        if group is None:
+            groups.append({'box': box, 'cuts': {index}})
+        else:
+            group['cuts'].add(index)
+    return [group['box'] for group in groups if len(group['cuts']) >= needed]
+
+
+def select_boxes(frames, places, min_score):
+    """Boxes a cut's focus is chosen from: its steady-subject boxes if any frame has one, else boxes
+    scoring ``min_score`` or more. Returns (boxes per frame, whether they are the steady subject)."""
+    steady = [[box for box in boxes if box[0] >= STEADY_MIN_SCORE and any(_iou(box, place) >= STEADY_IOU
+                                                                         for place in places)]
+              for boxes in frames]
+    if any(steady):
+        return steady, True
+    return [[box for box in boxes if box[0] >= min_score] for boxes in frames], False
+
+
 def choose_focus(per_frame):
     """Pick the main person: the largest confident box in each frame, then the median."""
     chosen = []
@@ -134,14 +193,27 @@ def load_cuts(path):
     return result
 
 
-def measure(cuts, read, detect):
-    output = []
+def measure_detail(cuts, read, detect, min_score=DEFAULT_MIN_SCORE):
+    """Detect people in every cut first, find steady places over all cuts, then pick each cut's focus.
+
+    ``detect`` must keep boxes down to ``min(STEADY_MIN_SCORE, min_score)``. Returns (rows, places)."""
+    detected = []
     for cut in cuts:
         frames = [read(time) for time in sample_times(cut['start_sec'], cut['end_sec'])]
-        detected = detect(frames)
-        output.append({'index': cut['index'], 'focus': choose_focus(detected), 'sampled_frames': len(frames),
-                       'frames_with_person': sum(bool(boxes) for boxes in detected)})
-    return output
+        detected.append((len(frames), detect(frames)))
+    places = steady_places([frames for _, frames in detected])
+    output = []
+    for cut, (count, frames) in zip(cuts, detected):
+        chosen, steady = select_boxes(frames, places, min_score)
+        focus = choose_focus(chosen)
+        output.append({'index': cut['index'], 'focus': focus, 'sampled_frames': count,
+                       'frames_with_person': sum(bool(boxes) for boxes in chosen),
+                       'steady_subject': bool(steady and focus)})
+    return output, places
+
+
+def measure(cuts, read, detect, min_score=DEFAULT_MIN_SCORE):
+    return measure_detail(cuts, read, detect, min_score)[0]
 
 
 def main():
@@ -167,9 +239,12 @@ def main():
         if not torch.cuda.is_available():
             raise ValueError('선택한 CUDA 장치를 사용할 수 없습니다. 실행 환경을 확인하세요.')
         model = model.to('cuda')
-    result = {'cuts': measure(cuts, lambda time: read_frame(args.ffmpeg, video, time),
-                              lambda frames: detect_people(frames, processor, model, people, args.min_score, args.device)),
-              'model': name, 'min_score': args.min_score, 'limitation': LIMITATION}
+    floor = min(STEADY_MIN_SCORE, args.min_score)
+    rows, places = measure_detail(cuts, lambda time: read_frame(args.ffmpeg, video, time),
+                                  lambda frames: detect_people(frames, processor, model, people, floor, args.device),
+                                  args.min_score)
+    result = {'cuts': rows, 'model': name, 'min_score': args.min_score, 'steady_min_score': STEADY_MIN_SCORE,
+              'steady_places': [[round(value, 4) for value in box] for box in places], 'limitation': LIMITATION}
     output = Path(args.output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(output.suffix + '.tmp')

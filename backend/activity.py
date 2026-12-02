@@ -39,6 +39,9 @@ SHARE_WINDOW_SEC = 60.0   # each minute first gets its share of the leads
 LEADS_PER_MINUTE = 2
 DARK_LEVEL = 24.0         # 90% of the small grey picture at or below this: a black screen
 BRIGHT_LEVEL = 232.0      # 90% at or above this: a white screen
+FLOOR_WINDOW_SEC = 15.0   # quiet level: 10th percentile of the loudness within this on each side
+FLOOR_PERCENTILE = 0.1
+AUDIBLE_ABOVE_FLOOR_DB = 12.0
 
 _TIME = re.compile(r'pts_time:([-0-9.eE+]+)')
 _VALUE = re.compile(r'^lavfi\.astats\.Overall\.RMS_level=(.+)$')
@@ -313,7 +316,47 @@ def combine(parts, duration):
     return {'version': VERSION, 'leads': found,
             'summary': {'picture_samples': len(picture), 'loudness_samples': len(sound),
                         'picture_rate_per_sec': RATE, 'loudness_step_sec': AUDIO_STEP_SEC,
-                        'z_threshold': Z_THRESHOLD, 'baseline_window_sec': WINDOW_SEC * 2}}
+                        'z_threshold': Z_THRESHOLD, 'baseline_window_sec': WINDOW_SEC * 2,
+                        'busy_spans': busy_spans(picture, sound), 'audible_spans': audible_spans(sound)}}
+
+
+def audible_spans(sound):
+    """Where the loudest audio track is clearly above the quiet level around it, as merged [start, end].
+
+    The quiet level is the 10th percentile of the loudness within FLOOR_WINDOW_SEC on each side (room
+    tone, or a steady music or game-sound bed). Speech, laughter and sound effects stand
+    AUDIBLE_ABOVE_FLOOR_DB or more above it. Used to leave a pause between words alone when a sound
+    happens in it (backend/pause_tightening.py); a z-score burst misses a sound that is only as loud as
+    the speech around it."""
+    times = [time for time, _ in sound]
+    values = [value for _, value in sound]
+    spans, window, left, right = [], [], 0, 0
+    for index, time in enumerate(times):
+        while right < len(times) and times[right] <= time + FLOOR_WINDOW_SEC:
+            bisect.insort(window, values[right])
+            right += 1
+        while times[left] < time - FLOOR_WINDOW_SEC:
+            window.pop(bisect.bisect_left(window, values[left]))
+            left += 1
+        quiet = window[int(FLOOR_PERCENTILE * (len(window) - 1))]
+        if values[index] <= SILENT_DB or values[index] < quiet + AUDIBLE_ABOVE_FLOOR_DB:
+            continue
+        first, last = round(time - AUDIO_STEP_SEC / 2, 3), round(time + AUDIO_STEP_SEC / 2, 3)
+        if spans and first <= spans[-1][1] + 1e-6:
+            spans[-1][1] = last
+        else:
+            spans.append([first, last])
+    return spans
+
+
+def busy_spans(picture, sound):
+    """Every picture-change and loudness burst (no lead budget) as [start, end, peak], in time order.
+
+    Used to leave a silent pause alone when something may happen in it (backend/pause_tightening.py)."""
+    spans = [*bursts(picture, minimum=MIN_PICTURE_CHANGE, floor=1.0, step=1 / RATE),
+             *bursts(sound, minimum=MIN_LOUDNESS_DB, floor=1.5, step=AUDIO_STEP_SEC)]
+    return sorted([round(span['start_sec'], 2), round(span['end_sec'], 2), round(span['peak_sec'], 2)]
+                  for span in spans)
 
 
 def sample_times(leads, chunk, interval, margin=0.5):

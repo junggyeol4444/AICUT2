@@ -1036,6 +1036,7 @@ class PipelineManager:
                     'audio_discovery_exclusion_reason':producer_input.get('audio_discovery_exclusion_reason'),
                     'understanding_context_exclusion':producer_input.get('understanding_context_exclusion'),
                     **({'activity_leads':producer_input['activity_leads']} if producer_input.get('activity_leads') else {}),
+                    **({'activity_spans':producer_input['activity_spans']} if 'activity_spans' in producer_input else {}),
                     **({'content_type':[producer_input['content_type'],producer_input['content_categories'],
                                         'content-type-v2']}
                        if producer_input.get('content_type') else {}),
@@ -1317,6 +1318,7 @@ class PipelineManager:
             'context': (metadata.get('editorial_review') or {}).get('grounded_context') or metadata.get('required_context', ''),
             'editing_style': execution_style(style),
             'reviewed_editing_examples': examples,
+            **({'activity_spans': spans} if isinstance(spans := self.database.activity_spans(project_id), dict) else {}),
             'visual_evidence': metadata.get('visual_evidence', []),
             'production_knowledge': metadata.get('production_knowledge',[]),
             'title': episode.get('metadata', {}).get('title', '선택한 사건')}, ensure_ascii=False), encoding='utf-8')
@@ -1506,7 +1508,7 @@ class PipelineManager:
                 if options.get('framing_executable') and framing_request(timeline):
                     framing_command = options['framing_executable']
                     framing_signature = {
-                        'version': 'subject-framing-v1', 'command': framing_command,
+                        'version': 'subject-framing-v2', 'command': framing_command,
                         'model_identity': framing_model_identity(framing_command) or {'uncacheable_run': uuid.uuid4().hex},
                         'source': self._file_identity(project['file_path']), 'cuts': framing_request(timeline)}
                     framing = self._step(

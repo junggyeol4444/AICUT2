@@ -652,6 +652,7 @@ class Database:
             "production_patterns": self.list_production_patterns(),
             "episodes": episode_items,
             **({'activity_leads': activity} if (activity := self.activity_leads(project_id)) else {}),
+            **({'activity_spans': spans} if (spans := self.activity_spans(project_id)) is not None else {}),
         }
 
     def reviewed_editing_examples(self, style, *, include_excluded=False, connection=None):
@@ -1264,6 +1265,9 @@ class Database:
         # Applicability claims belong to this edit, never to the replaced timeline.
         if 'learning_effect_application' not in (edited.get('metadata') or {}):
             metadata.pop('learning_effect_application', None)
+        # So does the record of pauses shortened in the replaced cuts.
+        if 'pause_tightening' not in (edited.get('metadata') or {}):
+            metadata.pop('pause_tightening', None)
         # Mixed re-edits may echo the original episode metadata while moving its cuts.
         # Only a new assessment or an unchanged playback can carry that review forward.
         supplied_review = (edited.get('metadata') or {}).get('learned_dialogue_reuse_review')
@@ -1736,6 +1740,18 @@ class Database:
             row = connection.execute('SELECT leads_json FROM activity_measurements WHERE project_id=?',
                                      (project_id,)).fetchone()
         return json.loads(row['leads_json']) if row else []
+
+    def activity_spans(self, project_id: str) -> dict[str, list] | None:
+        """Every measured burst ([start, end, peak]) and audible stretch ([start, end]); None when activity
+        was not measured (or was measured before these were kept)."""
+        with self.connect() as connection:
+            row = connection.execute('SELECT summary_json FROM activity_measurements WHERE project_id=?',
+                                     (project_id,)).fetchone()
+        summary = json.loads(row['summary_json'] or '{}') if row else {}
+        bursts, audible = summary.get('busy_spans'), summary.get('audible_spans')
+        if not isinstance(bursts, list) or not isinstance(audible, list):
+            return None
+        return {'bursts': bursts, 'audible': audible}
 
     def set_episode_thumbnail(self, episode_id: str, thumbnail_path: str) -> None:
         """The thumbnail the user chose for this video (used when uploading it)."""

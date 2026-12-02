@@ -21,6 +21,7 @@ async function main() {
     '--add-data', `${path.resolve('backend/sound_grounding.py')}:backend`,
     '--add-data', `${path.resolve('backend/mixed_sound_grounding.py')}:backend`,
     '--add-data', `${path.resolve('backend/content_types.py')}:backend`,
+    '--add-data', `${path.resolve('backend/pause_tightening.py')}:backend`,
     '--add-data', `${path.resolve('backend/reference_style.py')}:backend`,
     '--add-data', `${path.resolve('backend/reference_style_worker.py')}:backend`,
     '--add-data', `${path.resolve('backend/speech_correspondence.py')}:backend`,

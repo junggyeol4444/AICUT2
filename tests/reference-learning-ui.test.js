@@ -128,3 +128,17 @@ test('style editor lists the measured videos, what they change, and a remove but
   assert.equal(referenceVideosHtml({style_id: 's2'}, escape), '');
   assert.equal(typeof api.removeReferenceVideo, 'function');
 });
+
+test('pause tightening note says what was shortened and what was kept', async () => {
+  const { pauseTighteningHtml } = await import('../src/reference-learning.js');
+  const html = pauseTighteningHtml({applied: true, target_sec: 0.2, limit_sec: 0.45, removed: [[11.1, 12.5], [14.7, 15.9]],
+    removed_sec: 2.6, kept_long_pauses: {busy: 1, protected: 0, short_piece: 2}});
+  assert.match(html, /0\.45초보다 긴 공백을 0\.2초로/);
+  assert.match(html, /2곳, 모두 2\.6초/);
+  assert.match(html, /11\.1–12\.5초/);
+  assert.match(html, /화면 변화·소리가 크게 바뀐 곳 1곳/);
+  assert.doesNotMatch(html, /화면 근거로 고른 구간/);
+  assert.match(pauseTighteningHtml({applied: false, target_sec: 0.2, limit_sec: 0.45, reason: '재지 않아 <줄이지 않음>'}),
+    /warning-text.*&lt;줄이지 않음/);
+  assert.equal(pauseTighteningHtml(undefined), '');
+});

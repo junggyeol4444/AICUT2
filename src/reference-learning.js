@@ -158,3 +158,19 @@ export function bindReferenceLearning(root, api, {state, workspace, pickFile, re
     } catch (error) { notify(error.message); }
   });
 }
+
+// What the edit did with the learned pause length (backend/pause_tightening.py), per episode.
+export function pauseTighteningHtml(record, escape = plain) {
+  if (!record || typeof record !== 'object') return '';
+  const head = `배운 말 사이 공백: ${number(record.limit_sec, 2)}초보다 긴 공백을 ${number(record.target_sec, 2)}초로 줄임`;
+  if (record.applied === false) return `<p class="warning-text">${escape(head)} — ${escape(record.reason || '적용하지 않았습니다.')}</p>`;
+  const removed = Array.isArray(record.removed) ? record.removed : [];
+  const kept = record.kept_long_pauses || {};
+  const notes = [['busy', '공백 안에서 화면 변화·소리가 크게 바뀐 곳'], ['protected', '화면 근거로 고른 구간'],
+    ['short_piece', '자르면 너무 짧은 조각이 남는 곳']]
+    .filter(([key]) => Number(kept[key]) > 0).map(([key, label]) => `${label} ${Number(kept[key])}곳`);
+  const body = removed.length
+    ? `${removed.length}곳, 모두 ${number(record.removed_sec, 1)}초를 뺐습니다(원본 ${removed.slice(0, 6).map(([a, b]) => `${number(a, 1)}–${number(b, 1)}초`).join(', ')}${removed.length > 6 ? ' 등' : ''}).`
+    : '줄일 긴 공백이 없었습니다.';
+  return `<p>${escape(head)} · ${escape(body)}${notes.length ? escape(` 그대로 둔 긴 공백: ${notes.join(', ')}.`) : ''}</p>`;
+}
