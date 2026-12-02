@@ -13,6 +13,19 @@ const effectNumbers = {bgm_gain_db:'BGM 음량(dB)',bgm_fade_in_sec:'BGM 등장 
   bgm_fade_out_sec:'BGM 퇴장 페이드(초)',transition_sec:'화면 검정 페이드(초)',zoom_ratio:'확대 배율'};
 const hexColor = value => /^&H[0-9a-f]{8}$/i.test(value || '') ? '#'+value.slice(8,10)+value.slice(6,8)+value.slice(4,6) : '#ffffff';
 
+const PART_LABELS = {cuts:'컷 편집', captions:'자막', speech:'말 사이 공백', sound_effects:'효과음'};
+
+export function referenceVideosHtml(style, escape) {
+  const videos = style.reference_learning || [];
+  if (!videos.length) return '';
+  return `<details><summary>완성 영상에서 배운 값 (영상 ${videos.length}개)</summary>
+    <ul>${(style.reference_application || []).map(line => `<li>${escape(line)}</li>`).join('')}</ul>
+    ${videos.map(video => `<p>${escape(video.source?.value || '영상')} · ${escape(String(video.measured_at || '').slice(0, 10))} · ${
+      Object.keys(video.parts || {}).map(part => escape(PART_LABELS[part] || part)).join(', ')}
+      <button type="button" data-remove-reference="${escape(style.style_id)}" data-reference-job="${escape(video.job_id)}">이 영상 값 빼기</button></p>`).join('')}
+  </details>`;
+}
+
 export function styleEditorHtml(style, labels, escape) {
   const sub=style.subtitle_style||{}, effects=style.render_settings||{};
   const numberFields=(fields,values,kind)=>Object.entries(fields).map(([key,label])=>
@@ -28,6 +41,7 @@ export function styleEditorHtml(style, labels, escape) {
       ${(e.style_observations||[]).length?`<details><summary>함께 저장한 편집 관찰 ${e.style_observations.length}개</summary>
       ${e.style_observations.map(o=>`<p><b>${escape(o.kind==='production_principle'?'상황별 제작 의도 추정':labels[o.kind]||o.kind)}</b> · ${escape(o.start_sec??'')}–${escape(o.end_sec??'')}초<br>${escape(o.description||o.evidence||'확인한 측정값')}${o.kind==='production_principle'?`<br>사용된 상황: ${escape(o.parameters?.situation||'')}<br>추정 목적: ${escape(o.parameters?.possible_purpose||'')}<br>적용하지 않을 상황: ${escape(o.parameters?.when_not_to_apply||'')}<br>제작 의도는 추론이며 효과가 검증된 규칙이 아닙니다.<br>${escape((o.parameters?.limitations||[]).join(' · '))}`:''}</p>`).join('')}
       <p>${escape((e.observation_limitations||[]).join(' · '))}</p></details>`:''}`).join('')||'<p>연결된 편집 예시가 없습니다.</p>'}</details>
+    ${referenceVideosHtml(style, escape)}
     <details><summary>자막 설정</summary><label><input type="checkbox" data-editor-subtitle-enabled ${style.subtitle_style?'checked':''}>이 편집법의 자막 설정 사용</label>
     <label>폰트 이름<input data-editor-subtitle="font_name" value="${escape(sub.font_name||'')}"></label>
     ${numberFields(subtitleNumbers,sub,'subtitle')}

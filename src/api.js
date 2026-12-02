@@ -119,6 +119,7 @@ export const api = {
   cancelReferenceLearning: id => request(`/learning/reference-video/${encodeURIComponent(id)}/cancel`,{method:'POST',body:'{}'}),
   approveReferenceLearning: (id,payload) => request(`/learning/reference-video/${encodeURIComponent(id)}/approve`,{method:'POST',body:JSON.stringify(payload)}),
   deleteReferenceLearning: id => request(`/learning/reference-video/${encodeURIComponent(id)}/delete`,{method:'POST',body:'{}'}),
+  removeReferenceVideo: (styleId,jobId) => request(`/learning/styles/${encodeURIComponent(styleId)}/reference-videos/${encodeURIComponent(jobId)}/remove`,{method:'POST',body:'{}'}),
   createContentCategory: value => request('/content-categories',{method:'POST',body:JSON.stringify(value)}),
   updateContentCategory: (id,changes) => request(`/content-categories/${encodeURIComponent(id)}`,{method:'POST',body:JSON.stringify(changes)}),
   deleteContentCategory: id => request(`/content-categories/${encodeURIComponent(id)}/delete`,{method:'POST',body:'{}'}),

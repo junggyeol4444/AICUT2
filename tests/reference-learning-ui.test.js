@@ -115,3 +115,16 @@ test('buttons start, approve and cancel through the API', async () => {
   await start.onclick();
   assert.match(message.textContent, /유튜브 영상 링크를 입력/);
 });
+
+test('style editor lists the measured videos, what they change, and a remove button', async () => {
+  const { referenceVideosHtml } = await import('../src/style-library.js');
+  const style = {style_id: 's1', reference_application: ['완성 영상 1개에서 잰 값의 <중간값>을 씁니다.'],
+    reference_learning: [{job_id: 'j1', source: {value: 'https://youtu.be/x'}, measured_at: '2026-12-02T01:00:00', parts: {cuts: {}, captions: {}}}]};
+  const html = referenceVideosHtml(style, escape);
+  assert.match(html, /완성 영상에서 배운 값 \(영상 1개\)/);
+  assert.match(html, /&lt;중간값>/);
+  assert.match(html, /https:\/\/youtu\.be\/x · 2026-12-02 · 컷 편집, 자막/);
+  assert.match(html, /data-remove-reference="s1" data-reference-job="j1"/);
+  assert.equal(referenceVideosHtml({style_id: 's2'}, escape), '');
+  assert.equal(typeof api.removeReferenceVideo, 'function');
+});

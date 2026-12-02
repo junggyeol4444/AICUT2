@@ -212,13 +212,33 @@ def update_style(database, style_id, changes):
     return value
 
 
+def remove_reference_video(database, style_id, job_id):
+    """Stop using one measured finished video in a style (the measurement job itself is kept)."""
+    with database.connect() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row = c.execute('SELECT profile_json FROM editing_styles WHERE style_id=?', (style_id,)).fetchone()
+        if row is None:
+            raise ValueError('편집법을 찾을 수 없습니다.')
+        value = json.loads(row[0])
+        kept = [entry for entry in value.get('reference_learning') or [] if entry.get('job_id') != job_id]
+        if len(kept) == len(value.get('reference_learning') or []):
+            raise ValueError('이 편집법에서 그 영상의 측정값을 찾을 수 없습니다.')
+        value['reference_learning'] = kept
+        c.execute('UPDATE editing_styles SET profile_json=? WHERE style_id=?',
+                  (json.dumps(value, ensure_ascii=False, allow_nan=False), style_id))
+    export_style_library(database)
+    return value
+
+
 def selected_style(database, project_id, *, connection=None, options=None):
     if options is None:
         options=database.run_options(project_id)
+    from .reference_learning import apply as apply_reference_learning
     style=options.get('editing_style_snapshot')
-    if style: return validate_style(style)
+    # Values measured in finished videos fill what the user left empty (backend/reference_learning.py).
+    if style: return apply_reference_learning(validate_style(style))
     style_id=options.get('editing_style_id')
     if not style_id: return None
     value=next((s for s in list_styles(database, connection=connection) if s['style_id']==style_id),None)
     if value is None: raise ValueError('선택한 편집법을 찾을 수 없습니다.')
-    return validate_style(value)
+    return apply_reference_learning(validate_style(value))

@@ -371,9 +371,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(self.runtime.reference_style.list())
             elif path == '/api/learning/styles':
                 from .editing_styles import list_styles
+                from .reference_learning import describe
                 self.json([{**s, 'learning_examples': [
                     {**example, 'enabled': example['pair_id'] not in s.get('excluded_pair_ids', [])}
-                    for example in self.runtime.database.reviewed_editing_examples(s, include_excluded=True)]}
+                    for example in self.runtime.database.reviewed_editing_examples(s, include_excluded=True)],
+                    'reference_application': describe(s)}
                            for s in list_styles(self.runtime.database)])
             elif path == "/api/learning/source-output":
                 self.json(self.runtime.database.list_source_output_pairs())
@@ -554,6 +556,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.json(self.runtime.reference_style.approve(path.split('/')[4], payload.get('target'), payload.get('parts')))
             elif path.startswith('/api/learning/reference-video/') and path.endswith('/delete'):
                 self.json(self.runtime.reference_style.remove(path.split('/')[4]))
+            elif path.startswith('/api/learning/styles/') and '/reference-videos/' in path and path.endswith('/remove'):
+                from .editing_styles import remove_reference_video
+                parts = path.split('/')
+                self.json(remove_reference_video(self.runtime.database, parts[4], parts[6]))
             elif path.startswith('/api/learning/styles/'):
                 from .editing_styles import update_style
                 self.json(update_style(self.runtime.database, path.split('/')[4], payload))

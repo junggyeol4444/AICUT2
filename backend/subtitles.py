@@ -86,6 +86,9 @@ class AssStyle:
     animation_ms: int = 0
     pop_scale_percent: float = 100
     slide_px: float = 0
+    # An opaque box behind the text (ASS BorderStyle 3): libass fills it with the outline color,
+    # with ``outline`` as the padding.
+    box: bool = False
 
     @classmethod
     def from_dict(cls, value: dict) -> "AssStyle":
@@ -131,10 +134,12 @@ class AssStyle:
             raise SubtitleError('자막 등장 효과에는 0보다 긴 시간이 필요합니다.')
         if animation == 'slide_up' and (position[0] is None or slide <= 0):
             raise SubtitleError('아래에서 올라오는 자막에는 자막 위치와 이동 거리가 필요합니다.')
+        if type(value.get('box', False)) is not bool:
+            raise SubtitleError('자막 상자 사용 여부가 올바르지 않습니다.')
         return cls(font,size,str(value['primary_color']),str(value['outline_color']),margin,
                    alignment,left,right,outline,shadow,bool(value.get('bold',False)),fade_in,fade_out,*position,
                    max_phrase_characters=phrase_limit, animation=animation, animation_ms=animation_ms,
-                   pop_scale_percent=float(scale_from), slide_px=float(slide))
+                   pop_scale_percent=float(scale_from), slide_px=float(slide), box=bool(value.get('box', False)))
 
 
 def _centiseconds(seconds: float, *, start: bool = False) -> int:
@@ -594,7 +599,7 @@ def write_ass_subtitles(
     dialogue_text = "\n".join(dialogue)
     style_text = '\n'.join(
         f'Style: {name},{value.font_name},{value.font_size},{value.primary_color},{value.outline_color},'
-        f'{-1 if value.bold else 0},0,0,0,100,100,0,0,1,{value.outline},{value.shadow},{value.alignment},'
+        f'{-1 if value.bold else 0},0,0,0,100,100,0,0,{3 if value.box else 1},{value.outline},{value.shadow},{value.alignment},'
         f'{value.margin_l},{value.margin_r},{value.margin_v},1' for name, value in named_styles)
     content = f"""[Script Info]
 ScriptType: v4.00+
