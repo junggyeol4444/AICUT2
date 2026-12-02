@@ -9,7 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.activity import VERSION, ActivityError, combine, leads, measure, robust_scores, sample_times
+from backend.activity import (VERSION, ActivityError, combine, leads, measure, picture_measurements, robust_scores,
+                              sample_times)
 from backend.database import Database
 from backend.environment import activity_options
 from backend.local_ai import discover_visual_candidates, observe_broadcast_frames, sampled_visual_context
@@ -65,6 +66,73 @@ class LeadRulesTests(unittest.TestCase):
         self.assertEqual([item['time'] for item in chosen], [31])
         self.assertEqual(chosen[0]['measured_activity']['kind'], 'loudness')
 
+    def test_every_minute_gets_its_share_before_the_busiest_stretch(self):
+        # Ten minutes: the first three are full of strong changes, the other seven have one weaker change each.
+        picture = []
+        for index in range(1, 2400):
+            time = index / 4
+            strong = time < 180 and time % 6 == 3
+            weak = time >= 180 and time % 60 == 30
+            picture.append((time, 40.0 if strong else 10.0 if weak else 1.0))
+        found = leads(picture, [], 600)
+        self.assertEqual(len(found), 20)
+        per_minute = [sum(1 for lead in found if minute * 60 <= lead['peak_sec'] < minute * 60 + 60)
+                      for minute in range(10)]
+        self.assertTrue(all(count >= 1 for count in per_minute), per_minute)
+        # The budget left after every minute's share still goes to the strongest leads.
+        self.assertEqual(sum(per_minute[:3]), 20 - 7, per_minute)
+        times = sorted(lead['peak_sec'] for lead in found)
+        self.assertTrue(all(later - earlier >= 5 for earlier, later in zip(times, times[1:])))
+
+    def test_black_and_white_screens_are_marked_and_looked_at_on_a_real_frame(self):
+        def level(time):
+            if 20 <= time < 30 or time == 50:
+                return 16.0, 16.0   # black
+            if 70 <= time < 80:
+                return 235.0, 240.0  # white
+            return 60.0, 180.0
+        frames = [index / 4 for index in range(0, 400)]
+        brightness = [(time, *level(time)) for time in frames]
+        picture = [(time, 50.0 if time in (20.0, 30.0, 50.0, 50.25, 70.0, 80.0, 90.0) else 1.0) for time in frames[1:]]
+        found = {lead['peak_sec']: lead for lead in leads(picture, [], 100, brightness=brightness)}
+        self.assertEqual(sorted(found), [20.0, 30.0, 50.0, 70.0, 80.0, 90.0])
+        self.assertEqual({time: found[time].get('screen') for time in found},
+                         {20.0: 'to_black', 30.0: 'from_black', 50.0: 'through_black', 70.0: 'to_white',
+                          80.0: 'from_white', 90.0: None})
+        # A peak on a black/white frame is looked at on the last frame of the change that is not.
+        self.assertEqual(found[20.0]['sample_sec'], 19.75)
+        self.assertEqual(found[50.0]['sample_sec'], 50.25)
+        self.assertEqual(found[70.0]['sample_sec'], 69.75)
+        self.assertNotIn('sample_sec', found[30.0])
+        chosen = sample_times(list(found.values()), {'start_sec': 0, 'end_sec': 100}, 5.0)
+        self.assertEqual([item['time'] for item in chosen], [19.75, 30.0, 50.25, 69.75, 80.0, 90.0])
+        self.assertEqual(chosen[2]['measured_activity']['screen'], 'through_black')
+        # Without brightness (an older measurement) nothing is marked.
+        self.assertFalse(any('screen' in lead for lead in leads(picture, [], 100)))
+
+    def test_one_pass_reads_three_values_and_falls_back_without_direct_prints(self):
+        printed = ''.join(f'frame:{index} pts:{index} pts_time:{index / 4:g}\nlavfi.signalstats.{key}={value}\n'
+                          for index in range(3) for key, value in (('YDIF', index * 2.5), ('YLOW', 16),
+                                                                    ('YHIGH', 20 + index)))
+        calls = []
+
+        def runner(command, **_):
+            graph = command[command.index('-vf') + 1]
+            calls.append(graph)
+            if 'direct' in graph and len(calls) == 1 and fail_direct:
+                return subprocess.CompletedProcess(command, 1, '', "[Parsed_metadata_4] Option 'direct' not found")
+            return subprocess.CompletedProcess(command, 0, printed, '')
+        for fail_direct in (False, True):
+            calls.clear()
+            change, brightness = picture_measurements('ffmpeg', 'x.mp4', 10, 20, runner=runner)
+            self.assertEqual(change, [(10.25, 2.5), (10.5, 5.0)])
+            self.assertEqual(brightness, [(10.0, 16.0, 20.0), (10.25, 16.0, 21.0), (10.5, 16.0, 22.0)])
+            self.assertEqual(len(calls), 2 if fail_direct else 1)
+            self.assertEqual(calls[0].count(':direct=1'), 3)
+            if fail_direct:
+                self.assertNotIn('direct', calls[1])
+                self.assertIn('metadata=mode=print:file=-', calls[1])
+
     def test_option_defaults_on_and_must_be_boolean(self):
         self.assertEqual(activity_options({}), {'activity_analysis': True})
         self.assertEqual(activity_options({'activity_analysis': False}), {'activity_analysis': False})
@@ -87,6 +155,21 @@ class RealMeasurementTests(unittest.TestCase):
         self.assertTrue(19.5 <= kinds['picture_change']['start_sec'] <= 20.5 <= kinds['picture_change']['end_sec'] <= 21.5)
         self.assertTrue(29.75 <= kinds['loudness']['start_sec'] and kinds['loudness']['end_sec'] <= 30.75)
         self.assertTrue(all('무슨 일이 있었는지' in item['limitation'] for item in result['leads']))
+
+    def test_a_real_cut_to_black_and_back_is_marked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            clip = Path(folder) / 'black.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x406080:s=320x180:r=30:d=10',
+                            '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=6',
+                            '-f', 'lavfi', '-i', 'color=c=0x80a040:s=320x180:r=30:d=14',
+                            '-filter_complex', '[0][1][2]concat=n=3:v=1:a=0[v]', '-map', '[v]',
+                            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', str(clip)], check=True)
+            result = combine([measure('ffmpeg', clip, 0, 30)], 30)
+        marked = [(round(lead['peak_sec']), lead.get('screen')) for lead in result['leads']]
+        self.assertEqual(marked, [(10, 'to_black'), (16, 'from_black')], result['leads'])
+        self.assertTrue(all('로딩·페이드' in lead['limitation'] for lead in result['leads']))
+        # The cut into black peaks on a black frame; it is looked at on the frame before.
+        self.assertLess(result['leads'][0]['sample_sec'], result['leads'][0]['peak_sec'])
 
     def test_pipeline_measures_then_looks_at_peaks_between_samples(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -9,6 +9,12 @@ level become *leads*: places worth looking at, never a claim about what happened
 
 The thresholds below are fixed presets chosen for robustness (median and MAD of
 the surrounding minute), not values learned from footage.
+
+Leads are spread over the whole source: every minute first gets its own strongest
+moments, and only the budget left over goes to the busiest stretches (v2). A change
+into, out of or through a near-black or near-white picture (loading screens, fades,
+blinks) is marked as such, and the frame shown to the vision model for it is the
+nearest one of the change that is not black or white.
 """
 from __future__ import annotations
 
@@ -18,7 +24,7 @@ import re
 import subprocess
 from typing import Callable
 
-VERSION = 'activity-v1'
+VERSION = 'activity-v2'
 RATE = 4.0  # picture samples per second
 AUDIO_STEP_SEC = 0.25
 WINDOW_SEC = 30.0  # baseline half-window
@@ -29,9 +35,13 @@ SCENE_CHANGE = 40.0  # a single-sample jump this large is a cut or a full-screen
 MERGE_GAP_SEC = 1.0
 LEAD_SPACING_SEC = 5.0
 SILENT_DB = -120.0
+SHARE_WINDOW_SEC = 60.0   # each minute first gets its share of the leads
+LEADS_PER_MINUTE = 2
+DARK_LEVEL = 24.0         # 90% of the small grey picture at or below this: a black screen
+BRIGHT_LEVEL = 232.0      # 90% at or above this: a white screen
 
 _TIME = re.compile(r'pts_time:([-0-9.eE+]+)')
-_VALUE = re.compile(r'^lavfi\.(?:signalstats\.YAVG|astats\.Overall\.RMS_level)=(.+)$')
+_VALUE = re.compile(r'^lavfi\.astats\.Overall\.RMS_level=(.+)$')
 
 
 class ActivityError(ValueError):
@@ -56,18 +66,59 @@ def _parse_metadata(text, offset):
     return series
 
 
-def picture_change(ffmpeg, source, start, end, *, runner: Callable = subprocess.run):
-    """Mean absolute difference of consecutive small grey frames (value at t compares t-0.25 s and t)."""
-    graph = (f'fps={RATE:g},scale=64:36:flags=area,format=gray,tblend=all_mode=difference,signalstats,'
-             'metadata=mode=print:key=lavfi.signalstats.YAVG:file=-')
-    # Loop-filter skipping only speeds decoding; 64x36 averages do not need deblocked pictures.
-    command = [ffmpeg, '-v', 'error', '-nostdin', '-skip_loop_filter', 'all', '-ss', f'{start:.3f}',
-               '-t', f'{end - start:.3f}', '-i', str(source), '-map', '0:v:0', '-an', '-sn', '-dn',
-               '-vf', graph, '-f', 'null', '-']
-    result = runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
+def _parse_frames(text, offset):
+    """Per-frame signalstats values: {time: {'YDIF': .., 'YLOW': .., 'YHIGH': ..}}."""
+    frames, time = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        match = _TIME.search(line)
+        if match:
+            time = round(offset + float(match.group(1)), 4)
+            continue
+        if time is None or not line.startswith('lavfi.signalstats.'):
+            continue
+        key, _, raw = line[len('lavfi.signalstats.'):].partition('=')
+        if key in _PICTURE_KEYS:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if math.isfinite(value):
+                frames.setdefault(time, {})[key] = value
+    return frames
+
+
+_PICTURE_KEYS = ('YDIF', 'YLOW', 'YHIGH')
+
+
+def _picture_graph(direct=True):
+    """Small grey frames with signalstats. One unbuffered print per key keeps the output to the three values
+    used here; FFmpeg builds without the metadata filter's ``direct`` option print every key instead
+    (several buffered prints to one pipe would cut lines apart)."""
+    prints = (','.join(f'metadata=mode=print:key=lavfi.signalstats.{key}:file=-:direct=1' for key in _PICTURE_KEYS)
+              if direct else 'metadata=mode=print:file=-')
+    return f'fps={RATE:g},scale=64:36:flags=area,format=gray,signalstats,{prints}'
+
+
+def picture_measurements(ffmpeg, source, start, end, *, runner: Callable = subprocess.run):
+    """Picture change (mean absolute difference from the frame 0.25 s earlier) and how dark/bright each
+    small grey frame is (10th and 90th percentile), from one decoding pass."""
+    def run(direct):
+        command = [ffmpeg, '-v', 'error', '-nostdin', '-skip_loop_filter', 'all', '-ss', f'{start:.3f}',
+                   '-t', f'{end - start:.3f}', '-i', str(source), '-map', '0:v:0', '-an', '-sn', '-dn',
+                   '-vf', _picture_graph(direct), '-f', 'null', '-']
+        return runner(command, capture_output=True, text=True, encoding='utf-8', errors='replace', check=False)
+    result = run(True)
+    if result.returncode and 'direct' in (result.stderr or ''):
+        result = run(False)
     if result.returncode:
         raise ActivityError((result.stderr or '')[-2000:] or '화면 변화량을 측정하지 못했습니다.')
-    return [(time, value) for time, value in _parse_metadata(result.stdout, start) if start <= time <= end]
+    frames = sorted((time, values) for time, values in _parse_frames(result.stdout, start).items() if start <= time <= end)
+    # The first frame has nothing before it to differ from.
+    change = [(time, values['YDIF']) for time, values in frames[1:] if 'YDIF' in values]
+    brightness = [(time, values['YLOW'], values['YHIGH']) for time, values in frames
+                  if 'YLOW' in values and 'YHIGH' in values]
+    return change, brightness
 
 
 def loudness(ffmpeg, audio, start, end, *, stream=0, runner: Callable = subprocess.run):
@@ -134,30 +185,97 @@ def bursts(series, *, minimum, floor, step):
     return spans
 
 
-def leads(picture, sound, duration, *, limit=None):
-    """Combine picture and loudness bursts into a bounded, spaced list of leads."""
+def _screen_state(low, high):
+    if high <= DARK_LEVEL:
+        return 'black'
+    if low >= BRIGHT_LEVEL:
+        return 'white'
+    return None
+
+
+def _screen(brightness, times, span):
+    """How a picture-change span relates to a black or white screen, from the frames it compares.
+
+    A span whose first change is at t0 and last at t1 compares the frames t0-0.25 ... t1. Returns
+    (kind, frame): kind is 'to_black' (ends black), 'from_black' (starts black), 'through_black' (black
+    only inside: a blink or a loading screen between two pictures), 'black' (black at both ends), the same
+    for white, or None. frame is set only when the peak frame itself is black or white: the last compared
+    frame that is not (what the picture shows after a loading screen, or before a cut to black).
+    """
+    if not brightness:
+        return None, None
+    first = span['start_sec'] + 0.5 / RATE - 1 / RATE
+    last = span['end_sec'] - 0.5 / RATE
+    lower = bisect.bisect_left(times, first - 0.05)
+    upper = bisect.bisect_right(times, last + 0.05)
+    frames = [(time, _screen_state(low, high)) for time, low, high in brightness[lower:upper]]
+    colour = next((state for _, state in frames if state), None)
+    if not colour:
+        return None, None
+    begins, ends = frames[0][1] == colour, frames[-1][1] == colour
+    kind = colour if begins and ends else f'from_{colour}' if begins else f'to_{colour}' if ends else f'through_{colour}'
+    peak = min(frames, key=lambda item: abs(item[0] - span['peak_sec']))
+    if not peak[1] or abs(peak[0] - span['peak_sec']) > 0.05:
+        return kind, None
+    return kind, next((time for time, state in reversed(frames) if not state), None)
+
+
+def leads(picture, sound, duration, *, brightness=None, limit=None):
+    """Combine picture and loudness bursts into a bounded, spaced list of leads spread over the source.
+
+    Every minute first gets up to ``LEADS_PER_MINUTE`` of its own strongest leads, so a busy stretch
+    (many scene changes) cannot use up the budget of a long calm one. What is left of the budget then
+    goes to the strongest remaining leads anywhere. Changes into, out of or through a black or white
+    screen (loading, fades, blinks) are marked with ``screen``; ``sample_sec`` then names a frame of the
+    change that is not black or white when the peak frame is.
+    """
     found = []
+    brightness = sorted(brightness or [])
+    times = [item[0] for item in brightness]
     for span in bursts(picture, minimum=MIN_PICTURE_CHANGE, floor=1.0, step=1 / RATE):
         kind = 'scene_change' if span['samples'] == 1 and span['value'] >= SCENE_CHANGE else 'picture_change'
-        found.append({**span, 'kind': kind})
+        screen, frame = _screen(brightness, times, span)
+        found.append({**span, 'kind': kind, **({'screen': screen} if screen else {}),
+                      **({'sample_sec': frame} if frame is not None else {})})
     for span in bursts(sound, minimum=MIN_LOUDNESS_DB, floor=1.5, step=AUDIO_STEP_SEC):
         found.append({**span, 'kind': 'loudness'})
-    found.sort(key=lambda item: -item['z'])
-    limit = limit if limit is not None else max(20, int(duration / 60 * 2))
+    limit = limit if limit is not None else max(20, int(duration / 60 * LEADS_PER_MINUTE))
     kept = []
-    for item in found:
+
+    def place(item):
         near = next((lead for lead in kept if abs(lead['peak_sec'] - item['peak_sec']) < LEAD_SPACING_SEC), None)
         if near:
             # The same moment measured both ways: keep one lead that says so.
             key = 'loudness' if item['kind'] == 'loudness' else 'picture_change'
-            near.setdefault('also', {})[key] = {'z': item['z'], 'value': item['value'], 'baseline': item['baseline']}
-            continue
-        if len(kept) < limit:
-            kept.append(dict(item))
+            if key != ('loudness' if near['kind'] == 'loudness' else 'picture_change'):
+                near.setdefault('also', {})[key] = {'z': item['z'], 'value': item['value'], 'baseline': item['baseline']}
+            return False
+        if len(kept) >= limit:
+            return False
+        kept.append(dict(item))
+        return True
+    order = lambda item: -item['z']
+    windows = {}
+    for item in found:
+        windows.setdefault(int(item['peak_sec'] // SHARE_WINDOW_SEC), []).append(item)
+    share = max(1, round(limit * SHARE_WINDOW_SEC / max(duration, SHARE_WINDOW_SEC)))
+    placed = set()
+    for window in sorted(windows):
+        taken = 0
+        for item in sorted(windows[window], key=order):
+            if taken >= share:
+                break
+            if place(item):
+                taken += 1
+                placed.add(id(item))
+    for item in sorted(found, key=order):
+        if id(item) not in placed:
+            place(item)
     return sorted(({
         'start_sec': item['start_sec'], 'end_sec': max(item['end_sec'], item['start_sec'] + 1e-3),
         'peak_sec': item['peak_sec'], 'kind': item['kind'], 'z': item['z'], 'value': item['value'],
         'baseline': item['baseline'], **({'also': item['also']} if item.get('also') else {}),
+        **({key: item[key] for key in ('screen', 'sample_sec') if key in item}),
         'unit': 'dBFS' if item['kind'] == 'loudness' else 'mean_abs_grey_difference',
     } for item in kept), key=lambda item: item['peak_sec'])
 
@@ -166,27 +284,32 @@ def measure(ffmpeg, source, start, end, *, audio_sources=(), runner: Callable = 
     """Measure one source range. ``audio_sources`` is a list of (path, stream_index)."""
     if not all(math.isfinite(value) for value in (start, end)) or start < 0 or end <= start:
         raise ActivityError('측정할 원본 시간 범위가 올바르지 않습니다.')
-    picture = picture_change(ffmpeg, source, start, end, runner=runner)
+    picture, brightness = picture_measurements(ffmpeg, source, start, end, runner=runner)
     sound = loudest([loudness(ffmpeg, path, start, end, stream=stream, runner=runner)
                      for path, stream in audio_sources])
     return {'version': VERSION, 'start_sec': start, 'end_sec': end,
             'picture_change': [[time, round(value, 3)] for time, value in picture],
+            'brightness': [[time, round(low, 1), round(high, 1)] for time, low, high in brightness],
             'loudness': [[time, round(value, 2)] for time, value in sound]}
 
 
 def combine(parts, duration):
     """Join chunk measurements (in time order) and derive leads over the whole source."""
-    picture, sound = [], []
+    picture, sound, brightness = [], [], []
     for part in sorted(parts, key=lambda item: item['start_sec']):
         if part.get('version') != VERSION:
             raise ActivityError('측정 결과 형식이 다릅니다. 다시 측정하세요.')
         picture.extend((time, value) for time, value in part['picture_change'])
+        brightness.extend((time, low, high) for time, low, high in part.get('brightness', []))
         sound.extend((time, value) for time, value in part['loudness'])
-    found = leads(picture, sound, duration)
+    found = leads(picture, sound, duration, brightness=brightness)
     for lead in found:
         lead['basis'] = 'measured_activity'
         lead['limitation'] = ('화면 변화량·소리 크기가 주변보다 크게 바뀐 시각일 뿐, 무슨 일이 있었는지는 '
                               '알려 주지 않습니다.')
+        if lead.get('screen'):
+            lead['limitation'] += (' 검은(또는 흰) 화면으로 바뀌거나 그런 화면을 지나간 곳이라 로딩·페이드·깜빡임일 수 '
+                                   '있습니다.')
     return {'version': VERSION, 'leads': found,
             'summary': {'picture_samples': len(picture), 'loudness_samples': len(sound),
                         'picture_rate_per_sec': RATE, 'loudness_step_sec': AUDIO_STEP_SEC,
@@ -202,13 +325,14 @@ def sample_times(leads, chunk, interval, margin=0.5):
     start, end = float(chunk['start_sec']), float(chunk['end_sec'])
     chosen = []
     for lead in leads:
-        time = float(lead['peak_sec'])
+        # A lead whose peak frame is a black/white screen is looked at on a frame of the change that is not.
+        time = float(lead.get('sample_sec', lead['peak_sec']))
         if not start <= time < end:
             continue
         regular = start + (round((time - start) / interval - 0.5) + 0.5) * interval
         if abs(time - regular) < margin or any(abs(time - item['time']) < margin for item in chosen):
             continue
         detail = {key: lead[key] for key in ('kind', 'z', 'value', 'baseline', 'unit', 'start_sec', 'end_sec',
-                                              'peak_sec', 'also') if key in lead}
+                                              'peak_sec', 'also', 'screen') if key in lead}
         chosen.append({'time': round(time, 4), 'measured_activity': detail})
     return chosen

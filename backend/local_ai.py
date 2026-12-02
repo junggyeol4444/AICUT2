@@ -3348,8 +3348,8 @@ def discover_visual_candidates(model, frames, *, input_characters=12000, checkpo
         nearest=min((pos for pos in (position-1,position) if 0<=pos<len(frame_times)),
                     key=lambda pos:abs(frame_times[pos]-peak))
         batch_activity[frame_locations[nearest][1]].append(
-            {key:lead[key] for key in ('start_sec','end_sec','peak_sec','kind','z','value','baseline','unit','also')
-             if key in lead})
+            {key:lead[key] for key in ('start_sec','end_sec','peak_sec','kind','z','value','baseline','unit','also',
+                                       'screen') if key in lead})
     cache_signature=signature_for(audio_fingerprints)
     if any(batch_activity):
         cache_signature=hashlib.sha256(json.dumps([cache_signature,'measured-activity-v1',batch_activity],
@@ -3391,7 +3391,9 @@ Use them only as uncertain context, never as evidence for unseen motion or new c
 consecutive frames, 4 per second) or loudness rose far above the surrounding minute, measured over the
 whole source, including between sampled frames. A frame carrying measured_activity was sampled at such
 a peak. A lead says that something changed, never what happened: describe only what frames show, and
-use leads to notice moments and to say which changes need temporal inspection.'''
+use leads to notice moments and to say which changes need temporal inspection. A lead with screen
+(to_black, from_black, through_black, black, or the same with white) passed into, out of or through an
+almost entirely black or white picture: often a loading screen, a fade or a blink, not content.'''
                        if batch_activity[batch_index] or any('measured_activity' in item for item in batch) else '')
         payload={'sampled_frames':batch}
         if batch_sound[batch_index]:payload['sampled_audio_context']=batch_sound[batch_index]
