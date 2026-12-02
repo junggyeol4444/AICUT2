@@ -201,6 +201,76 @@ def caption_pass(request, size, reader_models):
     return tracks, rate
 
 
+MAX_ENTRANCES = 24
+
+
+def _clip(ffmpeg, path, start, length, scale, crop):
+    """Gray frames of one region at the file's own frame rate, from ``start`` for ``length`` seconds."""
+    import numpy as np
+    x, y, width, height = crop
+    command = [ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-ss', f'{max(0.0, start):.3f}', '-t', f'{length:.3f}',
+               '-i', str(path), '-map', '0:v:0', '-an', '-sn', '-vf', f'{scale},crop={width}:{height}:{x}:{y},format=gray',
+               '-f', 'rawvideo', '-']
+    result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode:
+        raise ValueError('자막 등장 부분을 읽지 못했습니다: ' + result.stderr.decode('utf-8', 'replace')[-800:])
+    size = width * height
+    raw = result.stdout
+    return [np.frombuffer(raw, np.uint8, size, offset).reshape(height, width).astype(np.float32)
+            for offset in range(0, len(raw) - size + 1, size)]
+
+
+def entrance_pass(request, tracks, size):
+    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / fade / none).
+
+    Reads the caption's region at the file's own frame rate from ENTRANCE_BEFORE_SEC before its
+    tracked start to ENTRANCE_AFTER_SEC after it, and follows the settled caption's edges back in time
+    (backend/reference_style.py). At most MAX_ENTRANCES captions lasting 1 s or more are measured."""
+    import numpy as np
+    width, height = size
+    fps = float(request.get('frame_rate') or 30.0)
+    chosen = [track for track in tracks if track['end_sec'] - track['start_sec'] >= 1.0]
+    if len(chosen) > MAX_ENTRANCES:
+        step = len(chosen) / MAX_ENTRANCES
+        chosen = [chosen[int(index * step)] for index in range(MAX_ENTRANCES)]
+    for count, track in enumerate(chosen):
+        x0, y0, x1, y1 = track['box']
+        box_height = max(4.0, y1 - y0)
+        pad, reach = 0.2 * box_height, rs.ENTRANCE_REACH * box_height
+        left, top = max(0, int(x0 - pad - 0.1 * (x1 - x0))), max(0, int(y0 - pad - reach))
+        right, bottom = min(width, int(x1 + pad + 0.1 * (x1 - x0))), min(height, int(y1 + pad + reach))
+        # Halve big regions: the edges of a caption survive it and the search is four times faster.
+        factor = 2 if box_height >= 40 else 1
+        start = track['start_sec'] - rs.ENTRANCE_BEFORE_SEC
+        frames = _clip(request['ffmpeg'], request['video'], start,
+                       rs.ENTRANCE_BEFORE_SEC + min(rs.ENTRANCE_AFTER_SEC, track['end_sec'] - track['start_sec'] - 0.1),
+                       f'scale={width}:{height}', (left, top, right - left, bottom - top))
+        if len(frames) < 4:
+            continue
+        if factor == 2:
+            frames = [rs._small(frame) for frame in frames]
+        edges = [rs.edge_map(frame) for frame in frames]
+        # The settled caption's own edges: the median over its last frames keeps the still caption and
+        # weakens a moving background behind it.
+        settled = np.median(np.stack(edges[-min(8, max(1, len(edges) // 4)):]), axis=0)
+        box = [int((x0 - pad - left) / factor), int((y0 - pad - top) / factor),
+               int((x1 + pad - left) / factor), int((y1 + pad - top) / factor)]
+        template = settled[max(0, box[1]):box[3], max(0, box[0]):box[2]]
+        if template.size < 16 or float(template.std()) < 1.0:
+            continue
+        centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        rows = [rs.match_entrance(frame, template, centre, reach / factor) for frame in edges]
+        entrance = rs.classify_entrance(rows, fps, box_height / factor)
+        if entrance:
+            if entrance.get('shift_ratio') is not None:
+                entrance['shift_frame_ratio'] = round(entrance['shift_ratio'] * box_height / height, 4)
+            track['entrance'] = entrance
+        if count % 6 == 0:
+            progress(f'자막 등장 방식 재는 중 {count + 1}/{len(chosen)}')
+    return tracks
+
+
 def caption_regions(tracks, width, height, limit=60):
     """Distinct screen regions captions used, to time their changes in the cut pass."""
     regions, owners = [], []
@@ -342,6 +412,9 @@ def analyze(request):
     if tracks and sample_rate:
         rs.refine_caption_times(tracks, [region_differences[owner] if owner is not None else []
                                          for owner in owners], fps, 1 / sample_rate)
+        mark = time.time()
+        entrance_pass(request, tracks, (width, height))
+        timings['entrance_sec'] = round(time.time() - mark, 1)
     cuts = cut_result['cuts']
     cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
     effects = None
@@ -359,7 +432,10 @@ def analyze(request):
         limitations.append('음성 인식 결과가 없어 말 자막과 다른 자막을 나누지 못했습니다.')
     limitations += [
         '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다.',
-        '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과(튀어나옴·타자 효과)는 재지 않았습니다.' % (sample_rate or 0),
+        '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과는 1초 넘게 나온 자막 '
+        '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
+        '내려오기·페이드·없음으로 나눴습니다(타자 효과 등은 그 밖). 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
+        % (sample_rate or 0, MAX_ENTRANCES),
         '글자 크기는 채움 글자의 높이이고 글꼴은 알 수 없습니다.',
         '효과음은 주변보다 8dB 이상 갑자기 커진 소리입니다. 말소리만큼 작은 효과음은 놓치고, 영상 속 실제 소리(문 닫힘 등)도 효과음으로 셀 수 있습니다. '
         '종류는 소리 모델이 가장 비슷하다고 본 설명이며 공개 게임 효과음으로 재 보니 자주 틀렸습니다.',
@@ -375,7 +451,7 @@ def analyze(request):
                  'gradual': cut_result['gradual'][:100], 'flashes': cut_result['flashes'][:100]},
         'captions': {**captions,
                      'events': [{key: track.get(key) for key in ('start_sec', 'end_sec', 'text', 'box', 'look', 'speech_share',
-                                                               'speech_offset_sec', 'score')} for track in tracks][:600]},
+                                                               'speech_offset_sec', 'score', 'entrance')} for track in tracks][:600]},
         'speech': rs.speech_summary(transcript, cut_times),
         'sound_effects': {**(rs.effect_summary(effects, duration) or {}), 'sudden_sounds': len(onsets),
                           'events': (effects or [])[:300]} if request.get('has_audio') else None,

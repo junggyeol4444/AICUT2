@@ -107,6 +107,7 @@ def learned_profile(style):
             'emphasis_share': _median(_get(group, 'emphasis', 'share') for group in said),
             'emphasis_color': emphasis_colors.most_common(1)[0][0] if emphasis_colors else None,
             'emphasis_examples': [word for group in said for word in (_get(group, 'emphasis', 'examples') or [])][:8],
+            'entrance': learned_entrance([group.get('entrance') for group in said]),
         }
     other = [caption['other_captions'] for caption in captions if caption.get('other_captions')]
     if other:
@@ -123,6 +124,45 @@ def learned_profile(style):
                                     'during_speech_share': _median(item.get('during_speech_share') for item in effects),
                                     'kinds': [kind for kind, _ in kinds.most_common(4)]}
     return profile
+
+
+def learned_entrance(summaries):
+    """The caption entrance most measured videos used (backend/reference_style.py), with medians over
+    those videos; None when no video showed one way for at least half of its measured captions."""
+    found = [item for item in summaries if isinstance(item, dict) and item.get('kind') and (item.get('share') or 0) >= 0.5]
+    kind = _mode(item['kind'] for item in found)
+    if not kind:
+        return None
+    same = [item for item in found if item['kind'] == kind]
+    result = {'kind': kind, 'videos': len(same), 'measured': sum(item.get('measured') or 0 for item in same)}
+    for key in ('duration_sec', 'start_scale', 'shift_frame_ratio', 'start_alpha'):
+        value = _median(item.get(key) for item in same)
+        if value is not None:
+            result[key] = value
+    return result
+
+
+ENTRANCE_LABELS = {'none': '효과 없이 바로', 'pop': '작게 시작해 커지며(팝)', 'slide_up': '아래에서 올라오며',
+                   'slide_down': '위에서 내려오며', 'fade': '흐리게 시작해 또렷해지며(페이드)', 'other': '그 밖의 방식으로'}
+
+
+def entrance_style(entrance, position):
+    """Subtitle settings (backend/subtitles.py AssStyle) that reproduce a learned entrance, or {}.
+
+    ``position`` is the caption's anchor point (x, y) in the 1080p reference, needed for a slide.
+    The renderer has pop, slide-up and fade-in; a slide from above or another way is not reproduced."""
+    if not entrance or entrance.get('kind') not in ('pop', 'slide_up', 'fade'):
+        return {}
+    milliseconds = int(round(min(1.5, max(0.05, float(entrance.get('duration_sec') or 0.2))) * 1000))
+    if entrance['kind'] == 'pop':
+        scale = float(entrance.get('start_scale') or 0.5)
+        return {'animation': 'pop', 'animation_ms': milliseconds,
+                'pop_scale_percent': round(min(95.0, max(30.0, scale * 100)), 1)}
+    if entrance['kind'] == 'slide_up':
+        distance = float(entrance.get('shift_frame_ratio') or 0.03) * REFERENCE_HEIGHT
+        return {'animation': 'slide_up', 'animation_ms': milliseconds, 'slide_px': round(min(300.0, max(4.0, distance)), 1),
+                'position_x': position[0], 'position_y': position[1]}
+    return {'fade_in_ms': milliseconds}
 
 
 def _ass_color(hex_color):
@@ -158,6 +198,8 @@ def subtitle_style_from(profile):
         style.update(outline_color='&H00000000', outline=0, shadow=round(REFERENCE_HEIGHT / 540, 1))
     if group.get('characters_p90'):
         style['max_phrase_characters'] = int(min(40, max(8, round(group['characters_p90'] * 1.15))))
+    anchor = (REFERENCE_WIDTH / 2, {8: margin, 5: REFERENCE_HEIGHT / 2}.get(alignment, REFERENCE_HEIGHT - margin))
+    style.update(entrance_style(group.get('entrance'), anchor))
     return style
 
 
@@ -284,6 +326,18 @@ def describe(style):
         state = '직접 정한 자막 설정이 있어 쓰지 않음' if style.get('subtitle_style') else '다음 편집의 자막 모양으로 씀'
         look = ('상자' if subtitle.get('box') else f'테두리 {subtitle["outline"]}px' if subtitle.get('outline') else '테두리 없음')
         lines.append(f'자막 모양({state}): 크기 {subtitle["font_size"]}(1080p 기준), {look}, 글꼴은 잴 수 없어 {DEFAULT_FONT}.')
+    entrance = ((profile or {}).get('speech_captions') or {}).get('entrance')
+    if entrance:
+        label = ENTRANCE_LABELS.get(entrance['kind'], entrance['kind'])
+        detail = (f' {_number(entrance["duration_sec"], 2)}초' if entrance.get('duration_sec') else '') + (
+            f', 시작 크기 {round(entrance["start_scale"] * 100)}%' if entrance['kind'] == 'pop' and entrance.get('start_scale') else '')
+        if entrance['kind'] not in ('pop', 'slide_up', 'fade', 'none'):
+            state = '이 방식은 만들 수 없어 쓰지 않음'
+        elif style.get('subtitle_style'):
+            state = '직접 정한 자막 설정이 있어 쓰지 않음'
+        else:
+            state = '다음 편집의 자막에 씀' if entrance['kind'] != 'none' else '다음 편집도 효과 없이 띄움'
+        lines.append(f'자막 등장: {label}{detail} ({state}).')
     settings = style.get('render_settings') or {}
     for key, value in render_defaults_from(profile).items():
         if key == 'zoom_ratio':

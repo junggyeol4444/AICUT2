@@ -4,6 +4,8 @@ const STATUS = {QUEUED: '대기 중', RUNNING: '재는 중', REVIEW_PENDING: '�
   FAILED: '실패', CANCELLED: '중지됨'};
 export const PARTS = [['cuts', '컷 편집'], ['captions', '자막'], ['speech', '말 사이 공백'], ['sound_effects', '효과음']];
 const BANDS = {top: '위', middle: '가운데', bottom: '아래'};
+const ENTRANCES = {none: '효과 없이 바로', pop: '작게 시작해 커지며(팝)', slide_up: '아래에서 올라오며', slide_down: '위에서 내려오며',
+  fade: '흐리게 시작해 또렷해지며(페이드)', other: '그 밖의 방식(타자 효과 등)'};
 const KINDS = {hard: '일반 컷', jump: '점프 컷', punch_in: '확대 컷', punch_out: '축소 컷', dissolve: '디졸브',
   fade_black: '검은 화면 전환', fade_white: '흰 화면 전환'};
 
@@ -29,7 +31,17 @@ function captionGroupText(group, label) {
   const offset = group.start_after_speech_sec ? ` 말보다 ${number(group.start_after_speech_sec.median, 2)}초 ${group.start_after_speech_sec.median >= 0 ? '늦게' : '먼저'} 나옴.` : '';
   return `${label}: ${group.count}개 (${number(group.per_minute)}개/분), 화면 ${BANDS[group.band] || '—'}쪽 (아래 여백 ${percent(group.bottom_margin)}), `
     + `글자 높이 화면의 ${number((group.glyph_height_ratio || 0) * 100)}%, 글자 수 중간 ${number(group.characters?.median, 0)}자, `
-    + `표시 시간 중간 ${number(group.duration_sec?.median)}초 (초당 ${number(group.characters_per_sec)}자). 모양: ${shape}.${emphasis}${offset}`;
+    + `표시 시간 중간 ${number(group.duration_sec?.median)}초 (초당 ${number(group.characters_per_sec)}자). 모양: ${shape}.${emphasis}${offset}${entranceText(group.entrance)}`;
+}
+
+export function entranceText(entrance) {
+  if (!entrance) return '';
+  const kinds = Object.entries(entrance.kinds || {}).map(([kind, count]) => `${ENTRANCES[kind] || kind} ${count}`).join(', ');
+  const detail = [entrance.duration_sec ? `${number(entrance.duration_sec, 2)}초` : '',
+    entrance.kind === 'pop' && entrance.start_scale ? `시작 크기 ${percent(entrance.start_scale)}` : '',
+    entrance.kind?.startsWith('slide') && entrance.shift_frame_ratio ? `화면 높이의 ${number(entrance.shift_frame_ratio * 100)}% 이동` : '']
+    .filter(Boolean).join(', ');
+  return ` 등장: ${ENTRANCES[entrance.kind] || entrance.kind}${detail ? ` (${detail})` : ''} — 잰 자막 ${entrance.measured}개 중 ${percent(entrance.share)}${kinds ? ` [${kinds}]` : ''}.`;
 }
 
 export function captionsText(captions) {

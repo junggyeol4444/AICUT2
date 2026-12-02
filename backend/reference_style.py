@@ -595,6 +595,165 @@ def refine_caption_times(tracks, region_differences, fps, interval_sec):
 
 
 # ---------------------------------------------------------------------------
+# Caption entrance: how a caption comes on screen (pop / slide / fade / none)
+# ---------------------------------------------------------------------------
+
+ENTRANCE_SCALES = tuple(round(0.3 + 0.05 * step, 2) for step in range(15))   # 0.3 ... 1.0
+ENTRANCE_BEFORE_SEC = 0.5      # frames read before the tracked start (the start can be off for fades)
+ENTRANCE_AFTER_SEC = 0.9       # ... and after it; the caption is taken as settled by then
+ENTRANCE_REACH = 2.0           # a slide is searched up to this many caption-box heights away
+SETTLED_SCORE = 0.8            # a frame matches the settled caption from this share of its own score
+SETTLED_ALPHA = 0.8
+FADE_START_ALPHA = 0.6         # a fade starts at most this strong
+
+
+def edge_map(gray):
+    """Horizontal plus vertical absolute differences: text strokes and outlines stand out."""
+    gray = np.asarray(gray, dtype=np.float32)
+    horizontal = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
+    vertical = np.abs(np.diff(gray, axis=0, prepend=gray[:1, :]))
+    return horizontal + vertical
+
+
+def place(template, shape, centre_x, centre_y, scale):
+    """The template scaled about its centre and put at (centre_x, centre_y) on an empty canvas."""
+    height, width = template.shape
+    new_height, new_width = max(2, int(round(height * scale))), max(2, int(round(width * scale)))
+    small = template if (new_height, new_width) == (height, width) else resize(template, new_height, new_width)
+    canvas = np.zeros(shape, np.float32)
+    top, left = int(round(centre_y - new_height / 2)), int(round(centre_x - new_width / 2))
+    y0, x0 = max(0, top), max(0, left)
+    y1, x1 = min(shape[0], top + new_height), min(shape[1], left + new_width)
+    if y1 > y0 and x1 > x0:
+        canvas[y0:y1, x0:x1] = small[y0 - top:y1 - top, x0 - left:x1 - left]
+    return canvas
+
+
+def match_entrance(edges, template, centre, reach):
+    """Best placement of the settled caption's edges in one frame's edges.
+
+    Tries the caption scaled about its centre (a pop) and moved up or down (a slide). Returns
+    (score, scale, shift, alpha): the correlation, the scale, the vertical shift in pixels
+    (positive: lower than its settled place) and how strong the caption's edges are compared
+    with the settled frame (about the opacity during a fade)."""
+    energy = float((template * template).sum()) or 1.0
+    best = [(-1.0, 1.0, 0, 0.0)]
+
+    def consider(scale, shift):
+        placed = place(template, edges.shape, centre[0], centre[1] + shift, scale)
+        score = correlation(placed, edges)
+        if score > best[0][0]:
+            alpha = float((placed * edges).sum()) / (float((placed * placed).sum()) or energy)
+            best[0] = (score, scale, shift, alpha)
+    for scale in ENTRANCE_SCALES:
+        consider(scale, 0)
+    # Shifts coarse to fine: every ``step`` pixels, then every pixel around the best one.
+    limit = int(reach)
+    step = max(2, limit // 16)
+    for shift in range(-limit, limit + 1, step):
+        if shift:
+            consider(1.0, shift)
+    if best[0][1] == 1.0:
+        around = best[0][2]
+        for shift in range(max(-limit, around - step + 1), min(limit, around + step - 1) + 1):
+            if shift and shift != around:
+                consider(1.0, shift)
+    return best[0]
+
+
+def _moving(row, later):
+    """An entrance keeps changing the picture; a held caption or a still background does not.
+    ``later`` is the frame about 1/30 s after ``row`` (at 60 fps two frames can look the same)."""
+    return (abs(row[0] - later[0]) > 0.02 or abs(row[1] - later[1]) > 0.001 or row[2] != later[2]
+            or abs(row[3] - later[3]) > 0.02)
+
+
+def classify_entrance(rows, fps, box_height):
+    """rows: (score, scale, shift, alpha) per frame, in time order, ending on the settled caption.
+
+    The caption is settled from the first frame after which every frame matches it in place at full
+    strength. The frames just before show how it came in: smaller and growing (pop), moved and
+    coming back (slide), in place but faint and strengthening (fade). Each of those frames must
+    differ from the next one (a held previous caption or a still background does not move). One frame
+    from nothing to settled is no effect; anything else is 'other' (for example typing)."""
+    if not rows:
+        return None
+    reference = float(np.median([row[0] for row in rows[-5:]]))
+    strength = float(np.median([row[3] for row in rows[-5:]]))
+    if reference < 0.5:
+        return None
+
+    def settled(row):
+        # Relative to the settled frames themselves: compression and a moving background lower both a little.
+        return (row[0] >= SETTLED_SCORE * reference and row[1] >= 0.97 and abs(row[2]) <= 1
+                and row[3] >= SETTLED_ALPHA * strength)
+    index = len(rows) - 1
+    while index > 0 and settled(rows[index - 1]):
+        index -= 1
+    if index == 0:
+        return None        # already on screen when the window starts: its start was not seen
+
+    step = max(1, int(round(fps / 30)))
+
+    def run_of(accept):
+        found = []
+        for position in range(index - 1, -1, -1):
+            row, after = rows[position], rows[position + 1]
+            # Positions are measured on a grid, so one frame can repeat the next; a held picture repeats both.
+            if not accept(row, after) or not (_moving(row, rows[min(index, position + step)])
+                                              or _moving(row, rows[min(index, position + 2 * step)])):
+                break
+            found.append(row)
+        return found[::-1]
+    # The first frame of an entrance often matches too weakly to be counted (the caption is at its
+    # smallest or faintest), so a length counts one frame more than the frames that were seen.
+    # A pop grows towards full size; its last frame can already match at full size without being settled.
+    pop = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and row[1] <= after[1] + 0.1)
+    # Each run must change within itself: two frames of a held previous caption next to the new one do not.
+    if len(pop) >= 2 and min(row[1] for row in pop) <= 0.85 and max(row[1] for row in pop) - min(row[1] for row in pop) >= 0.1:
+        seen = float(min(row[1] for row in pop[:2]))
+        return {'kind': 'pop', 'frames': len(pop), 'duration_sec': round((len(pop) + 1) / fps, 3),
+                'start_scale': round(max(ENTRANCE_SCALES[0], seen - (1 - seen) / len(pop)), 2)}
+    # A slide comes back towards its place; its last frames can already be within a pixel of it.
+    slide = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) >= abs(after[2])
+                   and (after[2] == 0 or row[2] == 0 or (row[2] > 0) == (after[2] > 0)))
+    if len(slide) >= 2 and abs(slide[0][2]) >= 3 and abs(slide[0][2]) - abs(slide[-1][2]) >= 2:
+        first = slide[0][2]
+        return {'kind': 'slide_up' if first > 0 else 'slide_down', 'frames': len(slide),
+                'duration_sec': round((len(slide) + 1) / fps, 3), 'shift_ratio': round(abs(first) / box_height, 3)}
+    fade = run_of(lambda row, after: row[1] >= 0.97 and abs(row[2]) <= 1
+                  and 0.05 * strength <= row[3] < SETTLED_ALPHA * strength and row[3] <= after[3] + 0.05)
+    if len(fade) >= 2 and fade[0][3] <= FADE_START_ALPHA * strength and fade[-1][3] - fade[0][3] >= 0.1 * strength:
+        return {'kind': 'fade', 'frames': len(fade), 'duration_sec': round((len(fade) + 1) / fps, 3),
+                'start_alpha': round(fade[0][3] / strength, 2)}
+    last = rows[index - 1]
+    # Nothing like this caption just before it, or a held picture (the previous caption) that switched
+    # to it in one frame.
+    if last[0] < 0.5 * reference or index <= step or not _moving(rows[index - 1 - step], last):
+        return {'kind': 'none', 'frames': 0, 'duration_sec': 0.0}
+    return {'kind': 'other', 'frames': 0, 'duration_sec': None}
+
+
+def entrance_summary(entrances):
+    """The way most measured captions came in, with the median length and size of the motion."""
+    found = [item for item in entrances if item]
+    if not found:
+        return None
+    kinds = Counter(item['kind'] for item in found)
+    kind, count = kinds.most_common(1)[0]
+    same = [item for item in found if item['kind'] == kind]
+    result = {'kind': kind, 'share': round(count / len(found), 3), 'measured': len(found), 'kinds': dict(kinds)}
+    durations = [item['duration_sec'] for item in same if item.get('duration_sec') is not None]
+    if durations and kind != 'none':
+        result['duration_sec'] = _percentile(durations, .5)
+    for key in ('start_scale', 'shift_ratio', 'shift_frame_ratio', 'start_alpha'):
+        values = [item[key] for item in same if item.get(key) is not None]
+        if values:
+            result[key] = _percentile(values, .5)
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Caption look: fill and outline/box colors, outline thickness, glyph height, emphasized words
 # ---------------------------------------------------------------------------
 
@@ -1031,6 +1190,7 @@ def caption_group_summary(captions, duration_sec, frame_width, frame_height):
         },
         'emphasis': {'share': round(len(emphasized) / len(captions), 3), 'colors': dict(emphasis_colors.most_common(4)),
                      'examples': [word['text'] for look in emphasized for word in look['emphasis']][:12]},
+        'entrance': entrance_summary([track.get('entrance') for track in captions]),
         'first_starts_sec': starts[:3],
     }
 

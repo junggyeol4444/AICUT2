@@ -142,3 +142,15 @@ test('pause tightening note says what was shortened and what was kept', async ()
     /warning-text.*&lt;줄이지 않음/);
   assert.equal(pauseTighteningHtml(undefined), '');
 });
+
+test('caption entrance is described with how many captions showed it', async () => {
+  const { entranceText, captionsText } = await import('../src/reference-learning.js');
+  const text = entranceText({kind: 'pop', share: 0.9, measured: 10, kinds: {pop: 9, none: 1}, duration_sec: 0.2, start_scale: 0.52});
+  assert.match(text, /작게 시작해 커지며\(팝\) \(0\.2초, 시작 크기 52%\)/);
+  assert.match(text, /잰 자막 10개 중 90%/);
+  assert.match(text, /효과 없이 바로 1/);
+  assert.equal(entranceText(null), '');
+  assert.match(captionsText({speech_captions: {count: 3, per_minute: 2, band: 'bottom', look: {}, emphasis: {},
+    entrance: {kind: 'slide_up', share: 1, measured: 3, kinds: {slide_up: 3}, duration_sec: 0.3, shift_frame_ratio: 0.04}}}),
+    /아래에서 올라오며 \(0\.3초, 화면 높이의 4% 이동\)/);
+});
