@@ -152,7 +152,7 @@ def learned_entrance(summaries):
         return None
     same = [item for item in found if item['kind'] == kind]
     result = {'kind': kind, 'videos': len(same), 'measured': sum(item.get('measured') or 0 for item in same)}
-    for key in ('duration_sec', 'start_scale', 'shift_frame_ratio', 'start_alpha'):
+    for key in ('duration_sec', 'start_scale', 'shift_frame_ratio', 'start_alpha', 'chars_per_sec'):
         value = _median(item.get(key) for item in same)
         if value is not None:
             result[key] = value
@@ -160,16 +160,25 @@ def learned_entrance(summaries):
 
 
 ENTRANCE_LABELS = {'none': '효과 없이 바로', 'pop': '작게 시작해 커지며(팝)', 'slide_up': '아래에서 올라오며',
-                   'slide_down': '위에서 내려오며', 'fade': '흐리게 시작해 또렷해지며(페이드)', 'other': '그 밖의 방식으로'}
+                   'slide_down': '위에서 내려오며', 'fade': '흐리게 시작해 또렷해지며(페이드)',
+                   'typing': '한 글자씩 나타나며(타자)', 'other': '그 밖의 방식으로'}
+ENTRANCES_MADE = ('pop', 'slide_up', 'fade', 'typing', 'none')
+TYPING_CPS_RANGE = (3.0, 40.0)
 
 
 def entrance_style(entrance, position):
     """Subtitle settings (backend/subtitles.py AssStyle) that reproduce a learned entrance, or {}.
 
     ``position`` is the caption's anchor point (x, y) in the 1080p reference, needed for a slide.
-    The renderer has pop, slide-up and fade-in; a slide from above or another way is not reproduced."""
-    if not entrance or entrance.get('kind') not in ('pop', 'slide_up', 'fade'):
+    The renderer has pop, slide-up, fade-in and typing; a slide from above or another way is not
+    reproduced. Typing needs its measured speed (letters per second)."""
+    if not entrance or entrance.get('kind') not in ('pop', 'slide_up', 'fade', 'typing'):
         return {}
+    if entrance['kind'] == 'typing':
+        speed = entrance.get('chars_per_sec')
+        if type(speed) not in (int, float) or speed <= 0:
+            return {}
+        return {'animation': 'typing', 'typing_cps': round(min(TYPING_CPS_RANGE[1], max(TYPING_CPS_RANGE[0], speed)), 1)}
     milliseconds = int(round(min(1.5, max(0.05, float(entrance.get('duration_sec') or 0.2))) * 1000))
     if entrance['kind'] == 'pop':
         scale = float(entrance.get('start_scale') or 0.5)
@@ -407,9 +416,10 @@ def describe(style):
     entrance = ((profile or {}).get('speech_captions') or {}).get('entrance')
     if entrance:
         label = ENTRANCE_LABELS.get(entrance['kind'], entrance['kind'])
-        detail = (f' {_number(entrance["duration_sec"], 2)}초' if entrance.get('duration_sec') else '') + (
-            f', 시작 크기 {round(entrance["start_scale"] * 100)}%' if entrance['kind'] == 'pop' and entrance.get('start_scale') else '')
-        if entrance['kind'] not in ('pop', 'slide_up', 'fade', 'none'):
+        detail = (f' {_number(entrance["duration_sec"], 2)}초' if entrance.get('duration_sec') and entrance['kind'] != 'typing' else '') + (
+            f', 시작 크기 {round(entrance["start_scale"] * 100)}%' if entrance['kind'] == 'pop' and entrance.get('start_scale') else '') + (
+            f' 초당 {_number(entrance["chars_per_sec"])}자' if entrance['kind'] == 'typing' and entrance.get('chars_per_sec') else '')
+        if entrance['kind'] not in ENTRANCES_MADE or (entrance['kind'] == 'typing' and not entrance.get('chars_per_sec')):
             state = '이 방식은 만들 수 없어 쓰지 않음'
         elif style.get('subtitle_style'):
             state = '직접 정한 자막 설정이 있어 쓰지 않음'

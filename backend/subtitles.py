@@ -89,6 +89,8 @@ class AssStyle:
     # An opaque box behind the text (ASS BorderStyle 3): libass fills it with the outline color,
     # with ``outline`` as the padding.
     box: bool = False
+    # Typing entrance: letters appear one by one at this many per second (animation 'typing').
+    typing_cps: float = 0
 
     @classmethod
     def from_dict(cls, value: dict) -> "AssStyle":
@@ -121,8 +123,13 @@ class AssStyle:
                 if dimension in value and coordinate > float(value[dimension]):
                     raise SubtitleError('자막 위치가 기준 화면 범위를 벗어났습니다.')
         animation = value.get('animation', 'none')
-        if animation not in ('none', 'pop', 'slide_up'):
-            raise SubtitleError('자막 등장 효과는 없음·팝·아래에서 올라오기 중에서 선택하세요.')
+        if animation not in ('none', 'pop', 'slide_up', 'typing'):
+            raise SubtitleError('자막 등장 효과는 없음·팝·아래에서 올라오기·타자 중에서 선택하세요.')
+        typing_cps = value.get('typing_cps', 0)
+        if type(typing_cps) not in (int, float) or not math.isfinite(typing_cps) or not 0 <= typing_cps <= 60:
+            raise SubtitleError('타자 효과의 초당 글자 수는 0~60 사이여야 합니다.')
+        if animation == 'typing' and typing_cps <= 0:
+            raise SubtitleError('타자 효과에는 초당 글자 수가 필요합니다.')
         animation_ms = value.get('animation_ms', 0)
         scale_from = value.get('pop_scale_percent', 100)
         slide = value.get('slide_px', 0)
@@ -130,7 +137,7 @@ class AssStyle:
                 or not math.isfinite(scale_from) or not 1 <= scale_from <= 400
                 or type(slide) not in (int, float) or not math.isfinite(slide) or slide < 0):
             raise SubtitleError('자막 등장 효과의 시간·크기·이동 거리가 올바르지 않습니다.')
-        if animation != 'none' and animation_ms == 0:
+        if animation in ('pop', 'slide_up') and animation_ms == 0:
             raise SubtitleError('자막 등장 효과에는 0보다 긴 시간이 필요합니다.')
         if animation == 'slide_up' and (position[0] is None or slide <= 0):
             raise SubtitleError('아래에서 올라오는 자막에는 자막 위치와 이동 거리가 필요합니다.')
@@ -139,7 +146,8 @@ class AssStyle:
         return cls(font,size,str(value['primary_color']),str(value['outline_color']),margin,
                    alignment,left,right,outline,shadow,bool(value.get('bold',False)),fade_in,fade_out,*position,
                    max_phrase_characters=phrase_limit, animation=animation, animation_ms=animation_ms,
-                   pop_scale_percent=float(scale_from), slide_px=float(slide), box=bool(value.get('box', False)))
+                   pop_scale_percent=float(scale_from), slide_px=float(slide), box=bool(value.get('box', False)),
+                   typing_cps=float(typing_cps))
 
 
 def _centiseconds(seconds: float, *, start: bool = False) -> int:
@@ -354,7 +362,8 @@ def screen_caption_cues(cuts: list[dict], items: list[dict], duration_sec: float
 
 
 def _entrance_tags(style, length_ms):
-    """Override tags that make one whole event enter like ``style`` (pop, slide-up or fade-in)."""
+    """Override tags that make one whole event enter like ``style`` (pop, slide-up or fade-in; typing is
+    in the text itself, typed_text)."""
     tags, moved = '', False
     if style.fade_in_ms or style.fade_out_ms:
         scale = min(1.0, length_ms / max(1, style.fade_in_ms + style.fade_out_ms))
@@ -369,6 +378,45 @@ def _entrance_tags(style, length_ms):
     if style.position_x is not None and not moved:
         tags += r'{\pos(' + f'{style.position_x:g},{style.position_y:g}' + ')}'
     return tags
+
+
+TYPING_SHARE = 0.7   # a typed event shows its whole text by this share of its time on screen
+
+
+def typed_text(markup, skip, cps, length_ms):
+    """``markup`` with each visible letter after the first ``skip`` hidden until its turn (typing).
+
+    Override blocks and the \\N, \\n and \\h escapes stay as they are. A block that hides the rest of the
+    text (the part of a phrase not spoken yet) ends the typing: what follows stays hidden. Letters come
+    every 1/``cps`` seconds, faster when that would not finish within TYPING_SHARE of ``length_ms``."""
+    tokens, position = [], 0
+    while position < len(markup):
+        if markup[position] == '{' and '}' in markup[position:]:
+            end = markup.index('}', position) + 1
+            tokens.append(('block', markup[position:end]))
+            position = end
+        elif markup[position] == '\\' and position + 1 < len(markup) and markup[position + 1] in 'Nnh':
+            tokens.append(('escape', markup[position:position + 2]))
+            position += 2
+        else:
+            tokens.append(('letter', markup[position]))
+            position += 1
+    letters, seen = [], 0
+    for index, (kind, value) in enumerate(tokens):
+        if kind == 'block' and '\\alpha&HFF&' in value:
+            break
+        if kind == 'letter' and not value.isspace():
+            if seen >= skip:
+                letters.append(index)
+            seen += 1
+    if not letters:
+        return markup
+    step = 1000.0 / cps
+    if step * len(letters) > TYPING_SHARE * length_ms:
+        step = TYPING_SHARE * length_ms / len(letters)
+    turns = {index: round(order * step) for order, index in enumerate(letters)}
+    return ''.join((r'{\alpha&HFF&\t(' + f'{turns[index]},{turns[index] + 1}' + r',\alpha&H00&)}' + value)
+                   if index in turns else value for index, (kind, value) in enumerate(tokens))
 
 
 def _caption_band(alignment):
@@ -630,6 +678,7 @@ def write_ass_subtitles(
         except (LearnedSubtitleError, TypeError, KeyError) as error:
             raise SubtitleError('자막 관찰 계획을 적용할 수 없습니다. 기본 설정을 확인하세요.') from error
     phrase_bounds={}
+    phrase_first = {member: first for first, last in groups for member in range(first, last + 1)}
     if any(value.fade_in_ms or value.fade_out_ms or value.animation != 'none' for _, value in named_styles):
         for first, last in groups:
             bounds=(_centiseconds(float(cues[first]['start_sec']),start=True)/100,
@@ -668,7 +717,13 @@ def write_ass_subtitles(
             text=_phrase_fade(start_tick/100,end_tick/100,*phrase_bounds[cue_index],
                              cue_style.fade_in_ms,cue_style.fade_out_ms) + text
         moved = False
-        if cue_style.animation != 'none':
+        if cue_style.animation == 'typing':
+            # A growing phrase types only the letters new in this event; the ones shown before stay.
+            first = phrase_first[cue_index]
+            skip = (len(''.join(str(cues[cue_index - 1].get('text', '')).split()))
+                    if cue_index > first else 0)
+            text = typed_text(text, skip, cue_style.typing_cps, (end_tick - start_tick) * 10)
+        elif cue_style.animation != 'none':
             # One entrance per phrase. Later events of a growing phrase continue
             # the same motion from where it is at their start instead of restarting.
             elapsed = round((start_tick / 100 - phrase_bounds[cue_index][0]) * 1000)
@@ -698,6 +753,8 @@ def write_ass_subtitles(
             if end_tick <= start_tick or not text:
                 continue
             tags = _entrance_tags(screen, (end_tick - start_tick) * 10)
+            if screen.animation == 'typing':
+                text = typed_text(text, 0, screen.typing_cps, (end_tick - start_tick) * 10)
             dialogue.append(f"Dialogue: 1,{_time(start_tick / 100)},{_time(end_tick / 100)},Screen,"
                             f"{cue.get('kind') or 'screen'},0,0,0,,{tags}{text}")
     output = Path(output_path).expanduser().resolve()

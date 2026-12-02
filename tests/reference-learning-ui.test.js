@@ -180,3 +180,14 @@ test('cut tempo record shows the learned rate, the change and the jump cuts adde
   assert.match(cutTempoHtml({applied: false, learned_cuts_per_minute: 6, reason: '재지 않아'}), /warning-text.*재지 않아/);
   assert.equal(cutTempoHtml(null), '');
 });
+
+test('typing entrances are named with their speed and can be chosen in the style editor', async () => {
+  const { entranceText } = await import('../src/reference-learning.js');
+  assert.match(entranceText({kind: 'typing', measured: 5, share: 0.8, duration_sec: 0.6, chars_per_sec: 14.2, kinds: {typing: 4, none: 1}}),
+    /등장: 한 글자씩 나타나며\(타자\) \(0\.6초, 초당 14\.2자\) — 잰 자막 5개 중 80%/);
+  const { styleEditorHtml } = await import('../src/style-library.js');
+  const html = styleEditorHtml({style_id: 's', name: 'n', category: 'c', subtitle_style: {animation: 'typing', typing_cps: 12}},
+    {}, value => String(value));
+  assert.match(html, /<option value="typing" selected>한 글자씩 나타나기\(타자, 초당 글자 수 필요\)<\/option>/);
+  assert.match(html, /타자 속도\(초당 글자 수\)<input type="number" step="any" data-editor-subtitle="typing_cps" value="12">/);
+});

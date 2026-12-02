@@ -5,7 +5,7 @@ const STATUS = {QUEUED: '대기 중', RUNNING: '재는 중', REVIEW_PENDING: '�
 export const PARTS = [['cuts', '컷 편집'], ['captions', '자막'], ['speech', '말 사이 공백'], ['sound_effects', '효과음']];
 const BANDS = {top: '위', middle: '가운데', bottom: '아래'};
 const ENTRANCES = {none: '효과 없이 바로', pop: '작게 시작해 커지며(팝)', slide_up: '아래에서 올라오며', slide_down: '위에서 내려오며',
-  fade: '흐리게 시작해 또렷해지며(페이드)', other: '그 밖의 방식(타자 효과 등)'};
+  fade: '흐리게 시작해 또렷해지며(페이드)', typing: '한 글자씩 나타나며(타자)', other: '그 밖의 방식'};
 const KINDS = {hard: '일반 컷', jump: '점프 컷', punch_in: '확대 컷', punch_out: '축소 컷', dissolve: '디졸브',
   fade_black: '검은 화면 전환', fade_white: '흰 화면 전환'};
 
@@ -39,7 +39,8 @@ export function entranceText(entrance) {
   const kinds = Object.entries(entrance.kinds || {}).map(([kind, count]) => `${ENTRANCES[kind] || kind} ${count}`).join(', ');
   const detail = [entrance.duration_sec ? `${number(entrance.duration_sec, 2)}초` : '',
     entrance.kind === 'pop' && entrance.start_scale ? `시작 크기 ${percent(entrance.start_scale)}` : '',
-    entrance.kind?.startsWith('slide') && entrance.shift_frame_ratio ? `화면 높이의 ${number(entrance.shift_frame_ratio * 100)}% 이동` : '']
+    entrance.kind?.startsWith('slide') && entrance.shift_frame_ratio ? `화면 높이의 ${number(entrance.shift_frame_ratio * 100)}% 이동` : '',
+    entrance.kind === 'typing' && entrance.chars_per_sec ? `초당 ${number(entrance.chars_per_sec)}자` : '']
     .filter(Boolean).join(', ');
   return ` 등장: ${ENTRANCES[entrance.kind] || entrance.kind}${detail ? ` (${detail})` : ''} — 잰 자막 ${entrance.measured}개 중 ${percent(entrance.share)}${kinds ? ` [${kinds}]` : ''}.`;
 }

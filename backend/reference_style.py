@@ -595,7 +595,7 @@ def refine_caption_times(tracks, region_differences, fps, interval_sec):
 
 
 # ---------------------------------------------------------------------------
-# Caption entrance: how a caption comes on screen (pop / slide / fade / none)
+# Caption entrance: how a caption comes on screen (pop / slide / fade / typing / none)
 # ---------------------------------------------------------------------------
 
 ENTRANCE_SCALES = tuple(round(0.3 + 0.05 * step, 2) for step in range(15))   # 0.3 ... 1.0
@@ -605,6 +605,9 @@ ENTRANCE_REACH = 2.0           # a slide is searched up to this many caption-box
 SETTLED_SCORE = 0.8            # a frame matches the settled caption from this share of its own score
 SETTLED_ALPHA = 0.8
 FADE_START_ALPHA = 0.6         # a fade starts at most this strong
+TYPING_STRIPS = 12             # the caption is cut into this many strips, left to right, to see typing
+TYPING_PRESENT = 0.6           # a strip is drawn when it matches the settled caption this well (share of settled)
+TYPING_TEXT_ENERGY = 0.2       # strips with less edge energy than this share of the strongest one hold no text
 
 
 def edge_map(gray):
@@ -661,6 +664,81 @@ def match_entrance(edges, template, centre, reach):
     return best[0]
 
 
+def reveal_profile(edges, template, centre):
+    """For each vertical strip of the settled caption, left to right: (match, edge energy) in one frame.
+
+    ``match`` is the correlation between the frame's edges and the settled caption's edges inside the
+    strip, at the settled place and size. While a caption is typed, the strips on the left already match
+    as well as when it has settled and the strips on the right do not match at all."""
+    height, width = template.shape
+    top, left = int(round(centre[1] - height / 2)), int(round(centre[0] - width / 2))
+    y0, y1 = max(0, top), min(edges.shape[0], top + height)
+    x0, x1 = max(0, left), min(edges.shape[1], left + width)
+    if y1 <= y0 or x1 - x0 < TYPING_STRIPS:
+        return []
+    placed = place(template, edges.shape, centre[0], centre[1], 1.0)
+    bounds = np.linspace(x0, x1, TYPING_STRIPS + 1).astype(int)
+    profile = []
+    for first, last in zip(bounds, bounds[1:]):
+        strip = placed[y0:y1, first:last]
+        profile.append((correlation(strip, edges[y0:y1, first:last]), float((strip * strip).sum())))
+    return profile
+
+
+def _typing(reveals, fps):
+    """A typing entrance in ``reveals`` (reveal_profile per frame, ending on the settled caption), or None.
+
+    The caption counts as settled from the first frame after which every frame shows all its text
+    strips. Each frame of the run just before shows the caption drawn from its left edge up to some
+    strip and nothing after it; that drawn share (weighted by the strips' edge energy, about the share
+    of the letters) only grows, takes at least three different values (several letters) and starts at
+    most at 60%. The speed is the slope of the drawn share over time, fitted together with the settled
+    frame, so a run cut off by the start of the measured window still gives it."""
+    complete = [profile for profile in reveals[-5:] if len(profile) == TYPING_STRIPS]
+    if len(complete) < 3:
+        return None
+    reference = [float(np.median([profile[strip][0] for profile in complete])) for strip in range(TYPING_STRIPS)]
+    energy = [float(np.median([profile[strip][1] for profile in complete])) for strip in range(TYPING_STRIPS)]
+    strongest = max(energy) or 1.0
+    text = [strip for strip in range(TYPING_STRIPS) if energy[strip] >= TYPING_TEXT_ENERGY * strongest
+            and reference[strip] >= 0.5]
+    if len(text) < 4:
+        return None
+    total = sum(energy[strip] for strip in text)
+
+    def drawn(profile):
+        if len(profile) != TYPING_STRIPS:
+            return None
+        present = [profile[strip][0] >= TYPING_PRESENT * reference[strip] for strip in text]
+        count = present.index(False) if False in present else len(present)
+        if any(present[count:]):
+            return None
+        return round(sum(energy[strip] for strip in text[:count]) / total, 3)
+    shares = [drawn(profile) for profile in reveals]
+    index = len(shares)
+    while index > 0 and shares[index - 1] == 1.0:
+        index -= 1
+    if index == 0 or index == len(shares):
+        return None
+    run, later = [], 1.0
+    for position in range(index - 1, -1, -1):
+        share = shares[position]
+        if share is None or share > later or share <= 0:
+            break
+        run.append((position, share))
+        later = share
+    run = run[::-1]
+    values = [share for _, share in run]
+    if len(run) < 3 or len(set(values)) < 3 or min(values) > 0.6:
+        return None
+    slope = float(np.polyfit(np.array([position / fps for position, _ in run] + [index / fps]),
+                             np.array(values + [1.0]), 1)[0])
+    if slope <= 0:
+        return None
+    return {'kind': 'typing', 'frames': len(run), 'duration_sec': round(1.0 / slope, 3),
+            'reveal_per_sec': round(slope, 3)}
+
+
 def _moving(row, later):
     """An entrance keeps changing the picture; a held caption or a still background does not.
     ``later`` is the frame about 1/30 s after ``row`` (at 60 fps two frames can look the same)."""
@@ -668,20 +746,27 @@ def _moving(row, later):
             or abs(row[3] - later[3]) > 0.02)
 
 
-def classify_entrance(rows, fps, box_height):
-    """rows: (score, scale, shift, alpha) per frame, in time order, ending on the settled caption.
+def classify_entrance(rows, fps, box_height, reveals=None):
+    """rows: (score, scale, shift, alpha) per frame, in time order, ending on the settled caption;
+    ``reveals``: reveal_profile per frame (optional).
 
     The caption is settled from the first frame after which every frame matches it in place at full
-    strength. The frames just before show how it came in: smaller and growing (pop), moved and
-    coming back (slide), in place but faint and strengthening (fade). Each of those frames must
-    differ from the next one (a held previous caption or a still background does not move). One frame
-    from nothing to settled is no effect; anything else is 'other' (for example typing)."""
+    strength. The frames just before show how it came in: drawn from the left a little more each
+    frame (typing), smaller and growing (pop), moved and coming back (slide), in place but faint and
+    strengthening (fade). Each of those frames must differ from the next one (a held previous caption
+    or a still background does not move). One frame from nothing to settled is no effect; anything
+    else is 'other'."""
     if not rows:
         return None
     reference = float(np.median([row[0] for row in rows[-5:]]))
     strength = float(np.median([row[3] for row in rows[-5:]]))
     if reference < 0.5:
         return None
+    # Typing first: while it types, the caption's edges also strengthen as a fade's do, and its last
+    # frames already match the whole caption well enough to look settled.
+    typed = _typing(reveals, fps) if reveals else None
+    if typed:
+        return typed
 
     def settled(row):
         # Relative to the settled frames themselves: compression and a moving background lower both a little.
@@ -746,7 +831,7 @@ def entrance_summary(entrances):
     durations = [item['duration_sec'] for item in same if item.get('duration_sec') is not None]
     if durations and kind != 'none':
         result['duration_sec'] = _percentile(durations, .5)
-    for key in ('start_scale', 'shift_ratio', 'shift_frame_ratio', 'start_alpha'):
+    for key in ('start_scale', 'shift_ratio', 'shift_frame_ratio', 'start_alpha', 'reveal_per_sec', 'chars_per_sec'):
         values = [item[key] for item in same if item.get(key) is not None]
         if values:
             result[key] = _percentile(values, .5)

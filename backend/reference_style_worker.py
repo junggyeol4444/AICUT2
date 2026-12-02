@@ -222,7 +222,7 @@ def _clip(ffmpeg, path, start, length, scale, crop):
 
 
 def entrance_pass(request, tracks, size):
-    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / fade / none).
+    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / fade / typing / none).
 
     Reads the caption's region at the file's own frame rate from ENTRANCE_BEFORE_SEC before its
     tracked start to ENTRANCE_AFTER_SEC after it, and follows the settled caption's edges back in time
@@ -261,10 +261,15 @@ def entrance_pass(request, tracks, size):
             continue
         centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
         rows = [rs.match_entrance(frame, template, centre, reach / factor) for frame in edges]
-        entrance = rs.classify_entrance(rows, fps, box_height / factor)
+        reveals = [rs.reveal_profile(frame, template, centre) for frame in edges]
+        entrance = rs.classify_entrance(rows, fps, box_height / factor, reveals)
         if entrance:
             if entrance.get('shift_ratio') is not None:
                 entrance['shift_frame_ratio'] = round(entrance['shift_ratio'] * box_height / height, 4)
+            letters = len(''.join(str(track.get('text') or '').split()))
+            if entrance['kind'] == 'typing' and letters:
+                # Typing speed in letters per second: the read text's letters times the drawn share per second.
+                entrance['chars_per_sec'] = round(entrance['reveal_per_sec'] * letters, 2)
             track['entrance'] = entrance
         if count % 6 == 0:
             progress(f'자막 등장 방식 재는 중 {count + 1}/{len(chosen)}')
