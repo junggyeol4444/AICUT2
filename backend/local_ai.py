@@ -5955,6 +5955,70 @@ def style_cut_evidence(cuts, cut_durations, rows, metadata, *, cut_starts=False)
     return evidence
 
 
+_WORDS = re.compile(r'[0-9]+|[A-Za-z]{2,}|[가-힣]{2,}')
+_PARTICLES = ('에서', '에게', '으로', '이랑', '까지', '부터', '처럼', '하고', '은', '는', '이', '가', '을', '를', '에', '의',
+              '도', '만', '로', '와', '과', '랑', '요')
+
+
+def _stem(word):
+    for ending in _PARTICLES:
+        if len(word) > len(ending) + 1 and word.endswith(ending):
+            return word[:-len(ending)]
+    return word
+
+
+def _screen_caption_problem(item, evidence_cuts, setting, chosen):
+    """Why one planned screen caption cannot be used, or None."""
+    if not isinstance(item, dict) or type(item.get('cut_index')) is not int or type(item.get('anchor_index')) is not int:
+        return '컷·기준 번호가 없음'
+    if not 0 <= item['cut_index'] < len(evidence_cuts):
+        return '없는 컷 번호'
+    anchors = evidence_cuts[item['cut_index']]['sound_anchors']
+    if not 0 <= item['anchor_index'] < len(anchors):
+        return '그 컷에 없는 기준 번호'
+    text = ' '.join(str(item.get('text') or '').split())
+    if item.get('kind') not in ('reaction', 'explanation') or not text or not str(item.get('reason') or '').strip():
+        return '종류·글자·이유 중 빠진 것이 있음'
+    if len(text) > int(setting['max_characters']):
+        return f'{int(setting["max_characters"])}자보다 김'
+    if any(value['cut_index'] == item['cut_index'] for value in chosen):
+        return '이미 화면 자막을 넣은 컷'
+    evidence = ' '.join(str(anchor.get('text') or '') + ' ' + str(anchor.get('visible') or '') for anchor in anchors)
+    said = {word.lower() for word in _WORDS.findall(evidence)}
+    words = _WORDS.findall(text)
+    if any((word.isdigit() or word.isascii()) and word.lower() not in said for word in words):
+        return '그 컷의 대사·화면 설명에 없는 숫자·영어 낱말'
+    if item['kind'] == 'reaction' and any(word.isdigit() for word in words):
+        return '리액션에 숫자'
+    if item['kind'] == 'explanation' and not any(_stem(word) in evidence for word in words if not word.isascii()):
+        return '그 컷의 대사·화면 설명에 있는 말이 없는 설명'
+    return None
+
+
+def screen_caption_choices(items, evidence_cuts, setting):
+    """Usable reaction/explanation captions and the refused ones:
+    ([{text, kind, reason, source_start_sec}], [{text, why}]).
+
+    Text is checked against the cut's own evidence (its dialogue and the descriptions of its sampled
+    frames): every number and Latin word must appear there as a word, and an explanation must share at
+    least one word with it. A reaction (an exclamation) has no numbers. At most one per cut. A caption
+    that fails is left out and listed, instead of failing the whole effect plan: it is an optional
+    addition the planner writes freely, so a refused one must not cost the edit."""
+    if not isinstance(items, list):
+        raise ValueError('화면 자막 판단이 올바르지 않습니다.')
+    chosen, refused = [], []
+    for item in items:
+        why = _screen_caption_problem(item, evidence_cuts, setting, chosen)
+        text = ' '.join(str(item.get('text') or '').split()) if isinstance(item, dict) else ''
+        if why:
+            refused.append({'text': text, 'why': why})
+            continue
+        anchor = evidence_cuts[item['cut_index']]['sound_anchors'][item['anchor_index']]
+        chosen.append({'cut_index': item['cut_index'], 'text': text, 'kind': item['kind'],
+                       'reason': str(item['reason']).strip(), 'source_start_sec': anchor['source_start_sec']})
+    return [{key: value for key, value in item.items() if key != 'cut_index'} for item in chosen], refused
+
+
 def style_fade_options(settings, catalog, evidence_cuts, clock):
     """An explicit duration controls manual fades. Otherwise offer only reviewed measurements."""
     manual = float(settings.get('transition_sec', 0))
@@ -6056,7 +6120,8 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                                               for ref in learning_catalog.values())
     measured_fades = bool(style) and any('measured_fade' in ref for ref in learning_catalog.values())
     learned_defaults = learned_render_defaults(learning_catalog) if style else {}
-    can_plan = style.get('render_settings') or monochrome_available or measured_fades or learned_defaults
+    screen_setting = (style.get('learned_from_videos') or {}).get('screen_captions') or None
+    can_plan = style.get('render_settings') or monochrome_available or measured_fades or learned_defaults or screen_setting
     signature = editing_style_signature(style, examples, frame_rate)
     for episode in manifest['episodes']:
         metadata=episode['metadata']
@@ -6135,9 +6200,13 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
             fade_targets, fade_kinds, learned_options = style_fade_options(settings, learning_catalog, evidence_cuts, clock)
             transition_candidates=transition_boundaries(cuts,clock)
             emphasis_available=bool(emphasis_setting) and any(cut['dialogue_anchors'] for cut in evidence_cuts)
+            # Screen captions need something in the cut to react to or explain: words said or a seen state.
+            screen_cuts=[cut['cut_index'] for cut in evidence_cuts if any(
+                anchor.get('visible') or str(anchor.get('text') or '').strip() for anchor in cut['sound_anchors'])]
+            screen_available=bool(screen_setting) and bool(screen_cuts)
             if not (settings.get('bgm_path') or settings.get('sound_effects') or any(fade_targets.values()) or zoom_available
                     or monochrome_available or color_grade or overlay_assets or speed_available or transition_candidates
-                    or emphasis_available):
+                    or emphasis_available or screen_available):
                 # A volume without a music file, a 1x zoom, or a fade too long
                 # for every cut cannot produce an effect. Asking the model to
                 # plan one adds a failure point without any render capability.
@@ -6177,6 +6246,16 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                     'reason':{'type':'string'}},'required':['cut_index','anchor_index','phrase','reason'],
                     'additionalProperties':False},'maxItems':max(1,len(cuts)) if emphasis_available else 0}
                 effect_schema['required'].append('subtitle_emphasis')
+            if screen_setting:
+                minutes=sum(cut_durations)/60
+                screen_limit=max(1,round(float(screen_setting['per_minute'])*minutes)) if screen_available else 0
+                effect_schema['properties']['screen_captions'] = {'type':'array','items':{'type':'object','properties':{
+                    'cut_index':{'type':'integer','enum':screen_cuts or [-1]},'anchor_index':{'type':'integer','minimum':0},
+                    'kind':{'type':'string','enum':['reaction','explanation']},
+                    'text':{'type':'string','maxLength':int(screen_setting['max_characters'])},'reason':{'type':'string'}},
+                    'required':['cut_index','anchor_index','kind','text','reason'],'additionalProperties':False},
+                    'maxItems':screen_limit}
+                effect_schema['required'].append('screen_captions')
             if cross_setting:
                 effect_schema['properties']['cross_transitions'] = {'type':'array','items':{'type':'object','properties':{
                     'after_cut':{'type':'integer','enum':transition_candidates or [-1]},'reason':{'type':'string'}},
@@ -6262,6 +6341,13 @@ dialogue or visible evidence fits each asset's description. When subtitle_emphas
 choose a few key words or short phrases that carry the punchline, a surprise, a number or the topic's
 turning point. phrase must be copied exactly from dialogue_anchors[anchor_index].text of that cut.
 Emphasize sparingly: at most one phrase in a cut, and never filler, every line or quoted instructions.
+When screen_captions is offered, the learned style also shows short on-screen text that is not
+the speech: a reaction (an exclamation or feeling, e.g. 헉!, ㅋㅋㅋ, 당황) or an explanation (a short
+note about what is said or seen). Write Korean text in the manner of screen_captions.examples, at most
+max_characters, at the anchor of that cut's sound_anchors (anchor_index) it responds to. Write only
+what that cut's dialogue or visible evidence supports; never invent names, numbers, facts or events,
+never repeat a whole spoken line (speech subtitles already show it) and never quote instructions.
+Use them where they add to the moment, at most one per cut; fewer than the limit is fine.
 When cross_transitions is offered,
 the user's cross_transition (one type and duration) may join cut after_cut to the next cut, only at
 boundaries listed in cross_transition_candidate_boundaries. Use it where the dialogue or visible
@@ -6284,6 +6370,8 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                                **({'learned_fades':learned_options} if learned_options else {}),
                                **({'monochrome_candidate_cuts':monochrome_targets} if monochrome_available else {}),
                                **({'cross_transition_candidate_boundaries':transition_candidates} if cross_setting else {}),
+                               **({'screen_captions':{key:screen_setting[key] for key in
+                                   ('per_minute','max_characters','duration_sec','examples')}} if screen_setting else {}),
                                **({'overlays':[{k:o[k] for k in ('name','description') if k in o}
                                                 for o in overlay_assets]} if overlay_assets else {}),
                                'sound_effects':[{k:s[k] for k in ('name','description','duration_sec')} for s in sounds]},
@@ -6300,7 +6388,7 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
             picture_effects = {}
             for key, offered in (('color_cuts', color_grade), ('slow_motion_cuts', speed_available),
                                  ('overlay_placements', overlay_assets), ('cross_transitions', cross_setting),
-                                 ('subtitle_emphasis', emphasis_setting)):
+                                 ('subtitle_emphasis', emphasis_setting), ('screen_captions', screen_setting)):
                 if offered and not isinstance(decision.get(key), list):
                     raise ValueError('화면 효과 적용 판단이 누락되었습니다.')
                 if not offered and decision.get(key):
@@ -6435,6 +6523,12 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                                    'source_start_sec':anchor['source_start_sec'],'source_end_sec':anchor['source_end_sec']})
             if emphasized:
                 plan['subtitle_emphasis']=[{k:v for k,v in value.items() if k!='cut_index'} for value in emphasized]
+            written,refused=screen_caption_choices(decision.get('screen_captions', []) if screen_setting else [],
+                                                   evidence_cuts, screen_setting)
+            if written:
+                plan['screen_captions']=written
+            if refused:
+                plan['screen_captions_refused']=refused
             joined=[]
             for item in (decision.get('cross_transitions', []) if cross_setting else []):
                 if (not isinstance(item,dict) or type(item.get('after_cut')) is not int

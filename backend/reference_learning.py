@@ -28,6 +28,8 @@ REFERENCE_HEIGHT, REFERENCE_WIDTH = 1080, 1920
 MIN_USE_PER_MINUTE = 0.2       # a cut kind or transition used less often than this is not carried over
 EFFECTS_AT_CUT_SHARE = 0.15    # offer cut starts as sound-effect places when at least this share sat on cuts
 TEMPO_RULE = '학습한 컷 템포'
+SCREEN_RULE = '학습한 화면 자막'
+MAX_SCREEN_CHARACTERS = 20
 
 
 def _median(values, digits=3):
@@ -51,6 +53,33 @@ def _get(value, *keys):
 def entries(style):
     return [entry for entry in ((style or {}).get('reference_learning') or [])
             if isinstance(entry, dict) and isinstance(entry.get('parts'), dict)]
+
+
+def _group_profile(items, key):
+    """Medians over the videos of one caption group (what was said, or other on-screen text)."""
+    found = [(entry['parts']['captions'][key], entry.get('video') or {}) for entry in items
+             if isinstance(entry['parts'].get('captions'), dict) and entry['parts']['captions'].get(key)]
+    groups = [group for group, _ in found]
+    outlines = [_get(group, 'look', 'outline_px') / (video.get('read_height') or video.get('height'))
+                for group, video in found if isinstance(_get(group, 'look', 'outline_px'), (int, float))
+                and (video.get('read_height') or video.get('height'))]
+    return {
+        'videos': len(groups),
+        'band': _mode(group.get('band') for group in groups),
+        'center_x': _median(group.get('center_x') for group in groups),
+        'bottom_margin': _median(group.get('bottom_margin') for group in groups),
+        'top': _median(group.get('top') for group in groups),
+        'glyph_height_ratio': _median((group.get('glyph_height_ratio') for group in groups), 5),
+        'characters': _median(_get(group, 'characters', 'median') for group in groups),
+        'characters_p90': _median(_get(group, 'characters', 'p90') for group in groups),
+        'duration_sec': _median(_get(group, 'duration_sec', 'median') for group in groups),
+        'kind': _mode(_get(group, 'look', 'kind') for group in groups),
+        'fill_color': _mode(_get(group, 'look', 'fill_color') for group in groups),
+        'outline_color': _mode(_get(group, 'look', 'outline_color') for group in groups),
+        'box_color': _mode(_get(group, 'look', 'box_color') for group in groups),
+        'outline_ratio': _median(outlines, 6),
+        'entrance': learned_entrance([group.get('entrance') for group in groups]),
+    }
 
 
 def learned_profile(style):
@@ -82,37 +111,21 @@ def learned_profile(style):
     captions = [part['captions'] for part in parts if part.get('captions')]
     said = [caption['speech_captions'] for caption in captions if caption.get('speech_captions')]
     if said:
-        heights = [entry['video'].get('read_height') or entry['video'].get('height') for entry in items
-                   if entry['parts'].get('captions', {}).get('speech_captions') and isinstance(entry.get('video'), dict)]
-        outlines = [_get(group, 'look', 'outline_px') / height for group, height in zip(said, heights)
-                    if isinstance(_get(group, 'look', 'outline_px'), (int, float)) and height]
         emphasis_colors = Counter()
         for group in said:
             emphasis_colors.update(_get(group, 'emphasis', 'colors') or {})
         profile['speech_captions'] = {
-            'videos': len(said),
-            'band': _mode(group.get('band') for group in said),
-            'bottom_margin': _median(group.get('bottom_margin') for group in said),
-            'top': _median(group.get('top') for group in said),
-            'glyph_height_ratio': _median((group.get('glyph_height_ratio') for group in said), 5),
-            'characters': _median(_get(group, 'characters', 'median') for group in said),
-            'characters_p90': _median(_get(group, 'characters', 'p90') for group in said),
-            'duration_sec': _median(_get(group, 'duration_sec', 'median') for group in said),
+            **_group_profile(items, 'speech_captions'),
             'start_after_speech_sec': _median(_get(group, 'start_after_speech_sec', 'median') for group in said),
-            'kind': _mode(_get(group, 'look', 'kind') for group in said),
-            'fill_color': _mode(_get(group, 'look', 'fill_color') for group in said),
-            'outline_color': _mode(_get(group, 'look', 'outline_color') for group in said),
-            'box_color': _mode(_get(group, 'look', 'box_color') for group in said),
-            'outline_ratio': _median(outlines, 6),
             'emphasis_share': _median(_get(group, 'emphasis', 'share') for group in said),
             'emphasis_color': emphasis_colors.most_common(1)[0][0] if emphasis_colors else None,
             'emphasis_examples': [word for group in said for word in (_get(group, 'emphasis', 'examples') or [])][:8],
-            'entrance': learned_entrance([group.get('entrance') for group in said]),
         }
     other = [caption['other_captions'] for caption in captions if caption.get('other_captions')]
     if other:
-        profile['other_captions'] = {'per_minute': _median(group.get('per_minute') for group in other),
-                                     'band': _mode(group.get('band') for group in other)}
+        profile['other_captions'] = {**_group_profile(items, 'other_captions'),
+                                     'per_minute': _median(group.get('per_minute') for group in other),
+                                     'examples': [text for group in other for text in (group.get('examples') or [])][:12]}
     effects = [part['sound_effects'] for part in parts if part.get('sound_effects')]
     if effects:
         kinds = Counter()
@@ -172,9 +185,9 @@ def _ass_color(hex_color):
     return '&H00' + value[4:6].upper() + value[2:4].upper() + value[0:2].upper()
 
 
-def subtitle_style_from(profile):
-    """Caption look for the app's subtitle renderer (1080p reference, scaled to the output)."""
-    group = (profile or {}).get('speech_captions')
+def caption_style(group, *, sides=False):
+    """Look of one measured caption group for the app's subtitle renderer (1080p reference, scaled to the
+    output). With ``sides``, text measured in the left or right third is anchored there (screen captions)."""
     if not group or not group.get('glyph_height_ratio') or not group.get('fill_color'):
         return None
     font_size = max(16, round(group['glyph_height_ratio'] * REFERENCE_HEIGHT / GLYPH_PER_FONT_SIZE))
@@ -186,6 +199,10 @@ def subtitle_style_from(profile):
     else:
         alignment, margin = 2, round((group.get('bottom_margin') if group.get('bottom_margin') is not None else 0.08)
                                      * REFERENCE_HEIGHT)
+    centre_x = group.get('center_x') if sides else None
+    side = 'left' if isinstance(centre_x, (int, float)) and centre_x < 0.38 else \
+        'right' if isinstance(centre_x, (int, float)) and centre_x > 0.62 else 'centre'
+    alignment += {'left': -1, 'right': 1, 'centre': 0}[side]
     style = {'font_name': DEFAULT_FONT, 'font_size': font_size, 'primary_color': _ass_color(group['fill_color']),
              'alignment': alignment, 'margin_v': max(0, margin), 'margin_l': 60, 'margin_r': 60, 'bold': True,
              'reference_width': REFERENCE_WIDTH, 'reference_height': REFERENCE_HEIGHT}
@@ -198,9 +215,16 @@ def subtitle_style_from(profile):
         style.update(outline_color='&H00000000', outline=0, shadow=round(REFERENCE_HEIGHT / 540, 1))
     if group.get('characters_p90'):
         style['max_phrase_characters'] = int(min(40, max(8, round(group['characters_p90'] * 1.15))))
-    anchor = (REFERENCE_WIDTH / 2, {8: margin, 5: REFERENCE_HEIGHT / 2}.get(alignment, REFERENCE_HEIGHT - margin))
+    # The point a positioned (sliding) caption is anchored at, matching its alignment.
+    anchor = ({'left': 60, 'right': REFERENCE_WIDTH - 60, 'centre': REFERENCE_WIDTH / 2}[side],
+              {'top': margin, 'middle': REFERENCE_HEIGHT / 2}.get(band, REFERENCE_HEIGHT - margin))
     style.update(entrance_style(group.get('entrance'), anchor))
     return style
+
+
+def subtitle_style_from(profile):
+    """Caption look of what was said, for the app's subtitles."""
+    return caption_style((profile or {}).get('speech_captions'))
 
 
 def render_defaults_from(profile):
@@ -261,6 +285,15 @@ def rules_from(profile):
             text += (f' 자막의 {round(said["emphasis_share"] * 100)}% 정도에서 핵심 단어 하나를 다른 색으로 강조한다'
                      + (f'(예: {examples}).' if examples else '.'))
         rules['학습한 자막'] = text
+    other = (profile or {}).get('other_captions')
+    if other and (other.get('per_minute') or 0) >= MIN_USE_PER_MINUTE:
+        band = {'top': '위', 'middle': '가운데', 'bottom': '아래'}.get(other.get('band'), '아래')
+        examples = ', '.join(other.get('examples') or [])
+        rules[SCREEN_RULE] = (f'말을 그대로 옮기지 않은 화면 자막(리액션·설명 글자)을 분당 {_number(other["per_minute"])}개 정도, '
+                              f'화면 {band}쪽에 {_number(other.get("characters"), 0)}자 안팎으로 '
+                              f'{_number(other.get("duration_sec"))}초씩 띄운다'
+                              + (f'(학습한 영상의 예: {examples}).' if examples else '.')
+                              + ' 그 컷의 대사나 화면에 있는 것만 쓰고, 없는 사실을 만들지 않는다.')
     effects = (profile or {}).get('sound_effects')
     if effects and effects.get('per_minute'):
         places = [f'{label} {round(effects[key] * 100)}%' for key, label in
@@ -297,7 +330,29 @@ def apply(style):
     pauses = learned_pauses(profile, style)
     if pauses:
         result['learned_from_videos']['pauses'] = pauses
+    screen = learned_screen_captions(profile, style)
+    if screen:
+        result['learned_from_videos']['screen_captions'] = screen
     return result
+
+
+def learned_screen_captions(profile, style):
+    """What the effect planner needs to add reaction/explanation captions like the measured videos', and the
+    look the renderer draws them with; None when they were rare, unmeasurable, or the user wrote their own
+    '학습한 화면 자막' rule."""
+    other = (profile or {}).get('other_captions') or {}
+    own = ((style or {}).get('rules') or {}).get(SCREEN_RULE)
+    if (other.get('per_minute') or 0) < MIN_USE_PER_MINUTE or (isinstance(own, str) and own.strip()):
+        return None
+    look = caption_style(other, sides=True)
+    if not look:
+        return None
+    look.pop('max_phrase_characters', None)
+    characters = other.get('characters_p90') or other.get('characters') or 8
+    return {'per_minute': other['per_minute'],
+            'max_characters': int(min(MAX_SCREEN_CHARACTERS, max(4, round(characters * 1.2)))),
+            'duration_sec': round(min(4.0, max(0.6, float(other.get('duration_sec') or 1.5))), 2),
+            'examples': list(other.get('examples') or [])[:12], 'style': look}
 
 
 def learned_pauses(profile, style):
@@ -359,5 +414,14 @@ def describe(style):
     if (profile.get('sound_effects') or {}).get('per_minute') and not settings.get('sound_effects'):
         lines.append('효과음: 이 편집법에 효과음 파일이 없어 넣지 못합니다. 편집법 수정에서 효과음 파일을 등록하세요.')
     if profile.get('other_captions'):
-        lines.append('말이 아닌 자막(리액션·설명 글자)은 잰 값만 보여 주고 아직 새 편집에 만들지 않습니다.')
+        screen = learned_screen_captions(profile, style)
+        own = (style.get('rules') or {}).get(SCREEN_RULE)
+        if screen:
+            lines.append(f'화면 자막(리액션·설명 글자): 효과 기획 AI가 컷의 대사·화면을 보고 분당 {_number(screen["per_minute"])}개 정도까지 '
+                         f'{screen["max_characters"]}자 이하로 써서 {_number(screen["duration_sec"])}초씩 띄웁니다'
+                         '(학습한 글자 모양·위치로 그림, 말 자막이 켜진 영상에만 들어감).')
+        elif isinstance(own, str) and own.strip():
+            lines.append('화면 자막(리액션·설명 글자): 같은 이름의 직접 쓴 규칙이 있어 자동으로 만들지 않습니다.')
+        else:
+            lines.append('화면 자막(리액션·설명 글자): 학습한 영상에 드물거나 모양을 재지 못해 만들지 않습니다.')
     return lines

@@ -1565,6 +1565,11 @@ class PipelineManager:
                 emphasis_items = (episode.get('metadata', {}).get('style_edit_plan') or {}).get('subtitle_emphasis') or []
                 emphasis = ({**emphasis_style, 'items': emphasis_items}
                             if emphasis_style and emphasis_items and subtitle_style else None)
+                # Learned reaction/explanation captions are drawn with the speech captions' file.
+                screen_setting = ((run_style or {}).get('learned_from_videos') or {}).get('screen_captions')
+                screen_items = (episode.get('metadata', {}).get('style_edit_plan') or {}).get('screen_captions') or []
+                screen_captions = ({'style': screen_setting['style'], 'duration_sec': screen_setting['duration_sec'],
+                                    'items': screen_items} if screen_setting and screen_items and subtitle_style else None)
                 episode_hash = hashlib.sha256((render_hash + json.dumps({
                     'timeline': timeline, 'transcript': transcript,
                     'subtitle_style': subtitle_style,
@@ -1593,6 +1598,9 @@ class PipelineManager:
                     ], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
                 if emphasis:
                     subtitle_hash = hashlib.sha256((subtitle_hash + emphasis_signature).encode()).hexdigest()
+                if screen_captions:
+                    subtitle_hash = hashlib.sha256((subtitle_hash + ':screen-captions:' + json.dumps(
+                        screen_captions, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
                 output_path = render_root / f"{episode_id}.mp4"
                 style_plan = episode.get('metadata', {}).get('style_edit_plan') or {}
                 style_audio_cues = (style_plan.get('music_cues', []) + style_plan.get('sound_effect_cues', []))
@@ -1631,7 +1639,7 @@ class PipelineManager:
                                 artifact_root / "subtitles" / f"{episode_id}.ass",
                                 output_width, output_height,
                                 source=project['file_path'], alignment=alignment, runner=runner,
-                                save_output_cues=save_output_cues, emphasis=emphasis,
+                                save_output_cues=save_output_cues, emphasis=emphasis, screen_captions=screen_captions,
                                 frame_rate=media.get('frame_rate') or None,
                                 recognition={'executable': options.get('stt_executable'),
                                              'source_track_index': options.get('stt_track_index'),
@@ -1997,7 +2005,7 @@ class PipelineManager:
         )
 
     @staticmethod
-    def _generate_subtitles(cuts, transcript, style, output_path, width, height, *, source=None, alignment=None, runner=None, recognition=None, frame_rate=None, save_output_cues=False, emphasis=None) -> dict[str, Any]:
+    def _generate_subtitles(cuts, transcript, style, output_path, width, height, *, source=None, alignment=None, runner=None, recognition=None, frame_rate=None, save_output_cues=False, emphasis=None, screen_captions=None) -> dict[str, Any]:
         progress_path = Path(output_path).with_suffix('.progress.json')
         progress_path.parent.mkdir(parents=True, exist_ok=True)
         # A retry must never display the previous run's completed alignment.
@@ -2040,7 +2048,14 @@ class PipelineManager:
         report_progress('출력 영상용 자막 파일 생성')
         cues, duration = build_output_cues(cuts, transcript, frame_rate=frame_rate,
             max_phrase_characters=style.get('max_phrase_characters',24))
-        path = write_ass_subtitles(cues, style, output_path, duration, width=width, height=height, emphasis=emphasis)
+        screen = None
+        if screen_captions:
+            from .subtitles import screen_caption_cues
+            screen = {'style': screen_captions['style'],
+                      'cues': screen_caption_cues(cuts, screen_captions['items'], screen_captions['duration_sec'],
+                                                  frame_rate=frame_rate)}
+        path = write_ass_subtitles(cues, style, output_path, duration, width=width, height=height, emphasis=emphasis,
+                                   screen_captions=screen)
         prepared = {}
         if save_output_cues:
             cue_path = Path(output_path).with_suffix('.cues.json')
@@ -2056,6 +2071,7 @@ class PipelineManager:
         with Path(path).open(encoding='utf-8-sig') as captions:
             cue_count = sum(line.startswith('Dialogue: ') for line in captions)
         return {"path": path, "cue_count": cue_count, "duration_sec": duration, **prepared,
+                **({'screen_caption_count': len(screen['cues'])} if screen else {}),
                 'aligned_transcript_path': str(evidence_path) if evidence_path else None,
                 'recognition_rechecks': repairs,
                 'alignment_review_segments': [

@@ -1499,7 +1499,7 @@ class Database:
                 metadata.pop('style_effect_plan_pending_render', None)
             elif any((metadata.get('style_edit_plan') or {}).get(key)
                      for key in ('music_cues', 'sound_effect_cues', 'transitions', 'monochrome_cuts', 'cross_transitions',
-                                 'subtitle_emphasis')):
+                                 'subtitle_emphasis', 'screen_captions')):
                 metadata['style_effect_plan_pending_render'] = True
             metadata.update({key:value for key,value in render_metadata.items() if key not in _PRODUCER_EVIDENCE_KEYS})
             connection.execute('DELETE FROM rendered_edit_clocks WHERE episode_id=?', (episode_id,))

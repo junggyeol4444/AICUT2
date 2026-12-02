@@ -186,3 +186,15 @@ export function pauseTighteningHtml(record, escape = plain) {
     : '줄일 긴 공백이 없었습니다.';
   return `<p>${escape(head)} · ${escape(body)}${notes.length ? escape(` 그대로 둔 긴 공백: ${notes.join(', ')}.`) : ''}</p>`;
 }
+
+// Reaction/explanation captions the effect planner wrote for one episode (style_edit_plan.screen_captions).
+export function screenCaptionPlanHtml(plan, escape = plain) {
+  const items = Array.isArray(plan?.screen_captions) ? plan.screen_captions : [];
+  const refused = Array.isArray(plan?.screen_captions_refused) ? plan.screen_captions_refused : [];
+  if (!items.length && !refused.length) return '';
+  const kinds = {reaction: '리액션', explanation: '설명'};
+  return `<div class="output-path-label">화면 자막(학습한 리액션·설명 글자)</div>${items.map(item =>
+    `<p><b>원본 ${number(item.source_start_sec, 1)}초 · ${escape(kinds[item.kind] || item.kind)}</b> “${escape(item.text)}”<br>${escape(item.reason)}</p>`).join('')}${
+    refused.length ? `<p>넣지 않은 화면 자막 ${refused.length}개: ${refused.map(item =>
+      `“${escape(item.text || '')}”(${escape(item.why || '')})`).join(', ')}</p>` : ''}`;
+}

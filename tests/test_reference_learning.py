@@ -72,7 +72,8 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(any('직접 쓴 규칙이 우선' in line for line in lines))
         self.assertTrue(any('확대 배율 1.3배: 직접 정한 값이 있어 쓰지 않음' in line for line in lines))
         self.assertTrue(any('효과음 파일이 없어' in line for line in lines))
-        self.assertTrue(any('말이 아닌 자막' in line for line in lines))
+        # The other captions were measured without a look here, so none are made.
+        self.assertTrue(any('화면 자막(리액션·설명 글자)' in line and '만들지 않습니다' in line for line in lines))
         self.assertEqual(rl.describe(plain), [])
 
     def test_box_and_plain_caption_looks(self):

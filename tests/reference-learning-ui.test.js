@@ -154,3 +154,14 @@ test('caption entrance is described with how many captions showed it', async () 
     entrance: {kind: 'slide_up', share: 1, measured: 3, kinds: {slide_up: 3}, duration_sec: 0.3, shift_frame_ratio: 0.04}}}),
     /아래에서 올라오며 \(0\.3초, 화면 높이의 4% 이동\)/);
 });
+
+test('planned screen captions are listed with their source time and reason', async () => {
+  const { screenCaptionPlanHtml } = await import('../src/reference-learning.js');
+  const html = screenCaptionPlanHtml({screen_captions: [{text: '헉! <놀람>', kind: 'reaction', source_start_sec: 12.34, reason: '갑자기 나타남'}]});
+  assert.match(html, /원본 12\.3초 · 리액션/);
+  assert.match(html, /헉! &lt;놀람>/);
+  assert.match(html, /갑자기 나타남/);
+  assert.equal(screenCaptionPlanHtml({}), '');
+  assert.match(screenCaptionPlanHtml({screen_captions_refused: [{text: '레벨 5', why: '그 컷의 대사·화면 설명에 없는 숫자·영어 낱말'}]}),
+    /넣지 않은 화면 자막 1개: “레벨 5”\(그 컷의 대사·화면 설명에 없는 숫자·영어 낱말\)/);
+});

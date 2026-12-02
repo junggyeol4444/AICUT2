@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import math
 import hashlib
@@ -320,6 +320,96 @@ def build_output_cues(cuts: list[dict], transcript: list[dict], *, frame_rate=No
     return cues, output_offset
 
 
+def screen_caption_cues(cuts: list[dict], items: list[dict], duration_sec: float, *, frame_rate=None) -> list[dict]:
+    """Planned reaction/explanation captions on the output timeline.
+
+    Each item starts at its source moment inside a retained cut and stays ``duration_sec``, but not
+    past that cut's end (the next cut is another moment); shorter than 0.3 s is dropped."""
+    ordered = sorted(cuts, key=lambda item: int(item['sequence_order']))
+    try:
+        clock = cut_frame_clock(ordered, frame_rate)
+    except ValueError as error:
+        raise SubtitleError(str(error)) from error
+    placed, offset, total_frames, active = [], 0.0, 0, 0
+    for cut in ordered:
+        if cut.get('pacing_mode') == 'CUT':
+            continue
+        start, end, rate = float(cut['source_start_sec']), float(cut['source_end_sec']), playback_rate(cut)
+        length = float(Fraction(clock[1][active], 1) / clock[0]) if clock else output_span(cut)
+        for item in items:
+            moment = float(item['source_start_sec'])
+            if start <= moment < end:
+                first = offset + (moment - start) / rate
+                last = min(first + float(duration_sec), offset + length)
+                if last - first >= 0.3:
+                    placed.append({'start_sec': round(first, 3), 'end_sec': round(last, 3), 'text': str(item['text']),
+                                   'kind': item.get('kind')})
+        if clock:
+            total_frames += clock[1][active]
+            offset = float(Fraction(total_frames, 1) / clock[0])
+        else:
+            offset += length
+        active += 1
+    return sorted(placed, key=lambda cue: cue['start_sec'])
+
+
+def _entrance_tags(style, length_ms):
+    """Override tags that make one whole event enter like ``style`` (pop, slide-up or fade-in)."""
+    tags, moved = '', False
+    if style.fade_in_ms or style.fade_out_ms:
+        scale = min(1.0, length_ms / max(1, style.fade_in_ms + style.fade_out_ms))
+        tags += r'{\fad(' + f'{round(style.fade_in_ms * scale)},{round(style.fade_out_ms * scale)}' + ')}'
+    if style.animation == 'pop':
+        tags += (r'{\fscx' + f'{style.pop_scale_percent:.4g}' + r'\fscy' + f'{style.pop_scale_percent:.4g}'
+                 + r'\t(0,' + f'{style.animation_ms}' + r',\fscx100\fscy100)}')
+    elif style.animation == 'slide_up':
+        tags += (r'{\move(' + f'{style.position_x:g},{style.position_y + style.slide_px:.4g},{style.position_x:g},'
+                 f'{style.position_y:g},0,{style.animation_ms}' + ')}')
+        moved = True
+    if style.position_x is not None and not moved:
+        tags += r'{\pos(' + f'{style.position_x:g},{style.position_y:g}' + ')}'
+    return tags
+
+
+def _caption_band(alignment):
+    return 'bottom' if alignment <= 3 else 'middle' if alignment <= 6 else 'top'
+
+
+def clear_of_speech(screen: AssStyle, speech: AssStyle, width: int, height: int) -> AssStyle:
+    """Screen captions anchored on the same edge as the speech captions sit just past them, not on them.
+
+    Distances run from the shared edge (upward from the middle for centred captions); a caption covers
+    edge..edge+block, or edge±block/2 when centred. The speech block has as many lines as its longest
+    phrase wraps to (Korean glyphs are about as wide as the font size). Left vs right never overlap."""
+    band, side = _caption_band(screen.alignment), {1: 'left', 4: 'left', 7: 'left', 3: 'right', 6: 'right', 9: 'right'}
+    if band != _caption_band(speech.alignment) or {side.get(screen.alignment), side.get(speech.alignment)} == {'left', 'right'}:
+        return screen
+    centred = band == 'middle'
+
+    def edge(style):
+        if style.position_y is not None:
+            return {'bottom': height - style.position_y, 'top': style.position_y, 'middle': height / 2 - style.position_y}[band]
+        return 0.0 if centred else float(style.margin_v)
+
+    usable = max(1, width - speech.margin_l - speech.margin_r)
+    lines = max(1, min(3, math.ceil(speech.max_phrase_characters * speech.font_size / usable)))
+    speech_block = lines * speech.font_size * 1.2 + 2 * speech.outline
+    screen_block = screen.font_size * 1.2 + 2 * screen.outline
+    gap = 0.25 * screen.font_size
+    speech_low = edge(speech) - (speech_block / 2 if centred else 0)
+    screen_low = edge(screen) - (screen_block / 2 if centred else 0)
+    if screen_low >= speech_low + speech_block + gap or screen_low + screen_block + gap <= speech_low:
+        return screen
+    moved = speech_low + speech_block + gap + (screen_block / 2 if centred else 0)
+    moved = min(moved, (height - screen_block) / 2 if centred else height - screen_block)
+    if screen.position_y is not None:
+        return replace(screen, position_y=round({'bottom': height - moved, 'top': moved, 'middle': height / 2 - moved}[band]))
+    if not centred:
+        return replace(screen, margin_v=round(moved))
+    x = {'left': screen.margin_l, 'right': width - screen.margin_r}.get(side.get(screen.alignment), width / 2)
+    return replace(screen, position_x=round(x), position_y=round(height / 2 - moved))
+
+
 def _continues_phrase(cue, following):
     return (bool(cue.get('layout_text'))
             and cue['layout_text'] == following.get('layout_text')
@@ -484,9 +574,12 @@ def emphasized_layout(layout, visible_length, phrases, color, scale, restore_col
 def write_ass_subtitles(
     cues: list[dict], style_profile: dict, output_path: str | Path, duration_sec: float,
     width: int = 1920, height: int = 1080, *, learned_style_plan=None,
-    reviewed_subtitle_observations=None, style_profile_is_confirmed=True, emphasis=None,
+    reviewed_subtitle_observations=None, style_profile_is_confirmed=True, emphasis=None, screen_captions=None,
 ) -> str:
-    """Create an ASS file from output-timeline cues and a measured channel style profile."""
+    """Create an ASS file from output-timeline cues and a measured channel style profile.
+
+    ``screen_captions`` ({'style': ..., 'cues': [...]}, from screen_caption_cues) adds learned reaction/
+    explanation text in its own style above the speech captions."""
     style = AssStyle.from_dict(scale_subtitle_style(style_profile, width, height))
     emphasis = validate_emphasis(emphasis)
     if style.position_x is not None and (style.position_x > width or style.position_y > height):
@@ -594,6 +687,19 @@ def write_ass_subtitles(
         if cue_style.position_x is not None and not moved:
             text = r'{\pos(' + f'{cue_style.position_x:g},{cue_style.position_y:g}' + ')}' + text
         dialogue.append(f"Dialogue: 0,{serialized_start},{serialized_end},{style_name},{speaker},0,0,0,,{text}")
+    if screen_captions and screen_captions.get('cues'):
+        screen = clear_of_speech(AssStyle.from_dict(scale_subtitle_style(screen_captions['style'], width, height)),
+                                 style, width, height)
+        named_styles.append(('Screen', screen))
+        for cue in screen_captions['cues']:
+            start_tick = _centiseconds(float(cue['start_sec']), start=True)
+            end_tick = min(_centiseconds(float(cue['end_sec'])), _centiseconds(float(duration_sec)))
+            text = ' '.join(str(cue.get('text') or '').split()).replace('{', '(').replace('}', ')')
+            if end_tick <= start_tick or not text:
+                continue
+            tags = _entrance_tags(screen, (end_tick - start_tick) * 10)
+            dialogue.append(f"Dialogue: 1,{_time(start_tick / 100)},{_time(end_tick / 100)},Screen,"
+                            f"{cue.get('kind') or 'screen'},0,0,0,,{tags}{text}")
     output = Path(output_path).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     dialogue_text = "\n".join(dialogue)

@@ -1191,6 +1191,7 @@ def caption_group_summary(captions, duration_sec, frame_width, frame_height):
         'emphasis': {'share': round(len(emphasized) / len(captions), 3), 'colors': dict(emphasis_colors.most_common(4)),
                      'examples': [word['text'] for look in emphasized for word in look['emphasis']][:12]},
         'entrance': entrance_summary([track.get('entrance') for track in captions]),
+        'examples': list(dict.fromkeys(' '.join(track['text'].split()) for track in ordered if track['text'].strip()))[:12],
         'first_starts_sec': starts[:3],
     }
 
