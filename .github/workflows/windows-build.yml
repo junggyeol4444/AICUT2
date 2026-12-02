@@ -1,19 +1,21 @@
-# Windows build of AICUT Studio on a GitHub-hosted runner, started by pushing a tag named win-build-*.
+# Windows build of AICUT Studio on a GitHub-hosted runner, started by a push to the working branch whose
+# last commit message contains [win-build] (other pushes skip the job and use no runner time).
 # It builds the Python runtime (PyInstaller) and the Electron app folder with scripts/package-windows.cjs,
 # starts the packaged runtime once to ask /api/health, uploads the app folder (AICUT-win32-x64, with
 # install.cmd) as a run artifact, then runs the JS tests on Windows. It does not sign, release or
-# publish anything, and it runs only for the tagged commit.
+# publish anything.
 name: Windows build
 
 on:
   push:
-    tags: ['win-build-*']
+    branches: [aicut-source-2026-12-01]
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: contains(github.event.head_commit.message, '[win-build]')
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
