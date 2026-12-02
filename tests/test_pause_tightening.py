@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from backend import pause_tightening, reference_learning
-from backend.activity import audible_spans, busy_spans
+from backend.activity import audible_spans, busy_spans, sound_spans
 from backend.subtitles import build_output_cues
 
 
@@ -43,11 +43,21 @@ class SplitTest(unittest.TestCase):
         _, removals, kept = pause_tightening.split_cut(self.cut, ROWS, 0.2, 0.45, [11.8], [])
         self.assertEqual(removals, [(14.7, 15.9)])
         self.assertEqual(kept['busy'], 1)
-        # A sound in the silence (a laugh, an effect) keeps it too; sound right after a word is that word.
+        # A sound in the silence (a laugh, an effect) keeps it too.
         _, removals, kept = pause_tightening.split_cut(self.cut, ROWS, 0.2, 0.45, [], [], [(15.0, 15.25)])
         self.assertEqual((removals, kept['busy']), ([(11.1, 12.5)], 1))
+        # Sound that runs on past a word's reported end, or starts before the next word's reported start,
+        # is that speech: the pause is cut where it is heard (11.2-12.4), 0.1 s from each sound.
         _, removals, _ = pause_tightening.split_cut(self.cut, ROWS, 0.2, 0.45, [], [], [(10.75, 11.2), (12.4, 13.0)])
-        self.assertEqual(len(removals), 2)
+        self.assertEqual(removals, [(11.3, 12.3), (14.7, 15.9)])
+        # Sound bridging the whole pause keeps it.
+        _, removals, kept = pause_tightening.split_cut(self.cut, [ROWS[0]], 0.2, 0.45, [], [], [(10.5, 13.0)])
+        self.assertEqual((removals, kept['busy']), ([], 1))
+        # So does a sound too close to both words to tell whose it is (in a 0.55 s pause).
+        close = [row(0.0, 2.5, [('하나', 0.0, 1.0), ('둘', 1.55, 2.5)])]
+        cut = {'source_start_sec': 0.0, 'source_end_sec': 2.5, 'pacing_mode': 'KEEP'}
+        _, removals, kept = pause_tightening.split_cut(cut, close, 0.12, 0.45, [], [], [(1.2, 1.3)])
+        self.assertEqual((removals, kept['busy']), ([], 1))
         # A peak right at the next word is speech starting, not an event in the silence.
         _, removals, _ = pause_tightening.split_cut(self.cut, ROWS, 0.2, 0.45, [12.58], [])
         self.assertEqual(len(removals), 2)
@@ -69,25 +79,27 @@ class EpisodeTest(unittest.TestCase):
                 'metadata': {}}
 
     def test_without_activity_measurement_nothing_is_cut(self):
-        episode = self.episode()
-        record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, None)
-        self.assertFalse(record['applied'])
-        self.assertIn('재지 않아', record['reason'])
-        self.assertEqual(len(episode['timeline']), 2)
+        # Not measured, or measured before the fine sound edges were kept (activity-v2).
+        for spans in (None, {'bursts': [], 'audible': []}):
+            episode = self.episode()
+            record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, spans)
+            self.assertFalse(record['applied'])
+            self.assertIn('재지 않아', record['reason'])
+            self.assertEqual(len(episode['timeline']), 2)
 
     def test_episode_record_and_cuts(self):
         episode = self.episode()
-        record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [[20.0, 21.0, 20.5]], 'audible': []})
+        record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [[20.0, 21.0, 20.5]], 'audible': [], 'sound': []})
         self.assertTrue(record['applied'])
         self.assertEqual(record['removed'], [[11.1, 12.5], [14.7, 15.9]])
         self.assertEqual(record['removed_sec'], 2.6)
         self.assertEqual(len(episode['timeline']), 4)
         self.assertEqual(episode['metadata']['pause_tightening'], record)
         # Applying again finds nothing more to shorten.
-        again = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': []})
+        again = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': [], 'sound': []})
         self.assertEqual((again['removed'], len(episode['timeline'])), ([], 4))
         # No learned pauses: no record.
-        pause_tightening.apply([episode], ROWS, {'rules': {}}, {'bursts': [], 'audible': []})
+        pause_tightening.apply([episode], ROWS, {'rules': {}}, {'bursts': [], 'audible': [], 'sound': []})
         self.assertNotIn('pause_tightening', episode['metadata'])
 
     def test_mixed_long_form_keeps_its_records_in_step(self):
@@ -101,7 +113,7 @@ class EpisodeTest(unittest.TestCase):
             # Reviewed visual support inside the second pause: that pause must stay.
             'mixed_visual_support': [{'existing_cut_index': 0, 'start_sec': 14.8, 'end_sec': 15.5,
                                       'source_cut_start_sec': 10.0, 'source_cut_end_sec': 18.0}]}
-        record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': []})
+        record = pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': [], 'sound': []})
         self.assertEqual(record['removed'], [[11.1, 12.5]])
         self.assertEqual(record['kept_long_pauses']['protected'], 1)
         timeline, metadata = episode['timeline'], episode['metadata']
@@ -118,7 +130,7 @@ class EpisodeTest(unittest.TestCase):
 
     def test_subtitles_follow_the_split_cuts(self):
         episode = self.episode()
-        pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': []})
+        pause_tightening.tighten_episode(episode, ROWS, PAUSES, {'bursts': [], 'audible': [], 'sound': []})
         cuts = [{**cut, 'sequence_order': index} for index, cut in enumerate(episode['timeline'])]
         transcript = [{'start_sec': r['start_sec'], 'end_sec': r['end_sec'], 'text': r['text'],
                        'words': [{'start_sec': w['start'], 'end_sec': w['end'], 'word': w['word']} for w in r['words']]}
@@ -161,6 +173,14 @@ class BusySpansTest(unittest.TestCase):
         sound += [(40 + index / 4 + 0.125, -35.0) for index in range(0, 240)]
         self.assertEqual(audible_spans(sound), [[5.0, 8.0], [20.0, 20.25], [40.0, 52.0]])
 
+    def test_sound_edges_are_kept_every_fifty_milliseconds_at_six_db(self):
+        # Room tone at -60 dB; a soft start at -52 dB (8 dB over: sound) from 5.0 s, speech at -25 dB from 5.2 s
+        # to 6.0 s, a -57 dB rustle (3 dB over: not sound) at 7.0 s.
+        def level(time):
+            return -25.0 if 5.2 <= time < 6.0 else -52.0 if 5.0 <= time < 5.2 else -57.0 if 7.0 <= time < 7.1 else -60.0
+        fine = [(round(index * 0.05 + 0.025, 3), level(index * 0.05)) for index in range(0, 300)]
+        self.assertEqual(sound_spans(fine), [[5.0, 6.0]])
+
 
 class DatabaseTest(unittest.TestCase):
     def test_spans_are_stored_with_the_measurement(self):
@@ -172,15 +192,21 @@ class DatabaseTest(unittest.TestCase):
             database.set_media_info(project_id, {'duration_sec': 60, 'audio_tracks': 1, 'frame_rate': 30})
             self.assertIsNone(database.activity_spans(project_id))
             self.assertNotIn('activity_spans', database.analysis_input(project_id))
-            database.save_activity(project_id, {'version': 'activity-v2', 'leads': [],
-                                                'summary': {'busy_spans': [[1.0, 2.0, 1.5]], 'audible_spans': [[3.0, 4.0]]}})
-            spans = {'bursts': [[1.0, 2.0, 1.5]], 'audible': [[3.0, 4.0]]}
+            database.save_activity(project_id, {'version': 'activity-v3', 'leads': [],
+                                                'summary': {'busy_spans': [[1.0, 2.0, 1.5]], 'audible_spans': [[3.0, 4.0]],
+                                                            'sound_spans': [[3.0, 4.1]]}})
+            spans = {'bursts': [[1.0, 2.0, 1.5]], 'audible': [[3.0, 4.0]], 'sound': [[3.0, 4.1]]}
             self.assertEqual(database.activity_spans(project_id), spans)
             self.assertEqual(database.analysis_input(project_id)['activity_spans'], spans)
             # Measured with nothing found: empty lists still mean 'measured'.
+            database.save_activity(project_id, {'version': 'activity-v3', 'leads': [],
+                                                'summary': {'busy_spans': [], 'audible_spans': [], 'sound_spans': []}})
+            self.assertEqual(database.analysis_input(project_id)['activity_spans'],
+                             {'bursts': [], 'audible': [], 'sound': []})
+            # Measured before the fine sound edges were kept: not usable for cutting pauses.
             database.save_activity(project_id, {'version': 'activity-v2', 'leads': [],
                                                 'summary': {'busy_spans': [], 'audible_spans': []}})
-            self.assertEqual(database.analysis_input(project_id)['activity_spans'], {'bursts': [], 'audible': []})
+            self.assertIsNone(database.activity_spans(project_id))
             database.save_activity(project_id, {'version': 'activity-v2', 'leads': [], 'summary': {}})
             self.assertIsNone(database.activity_spans(project_id))
 

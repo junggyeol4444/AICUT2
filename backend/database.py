@@ -1265,9 +1265,10 @@ class Database:
         # Applicability claims belong to this edit, never to the replaced timeline.
         if 'learning_effect_application' not in (edited.get('metadata') or {}):
             metadata.pop('learning_effect_application', None)
-        # So does the record of pauses shortened in the replaced cuts.
-        if 'pause_tightening' not in (edited.get('metadata') or {}):
-            metadata.pop('pause_tightening', None)
+        # So do the records of pauses shortened and jump cuts added in the replaced cuts.
+        for key in ('pause_tightening', 'cut_tempo'):
+            if key not in (edited.get('metadata') or {}):
+                metadata.pop(key, None)
         # Mixed re-edits may echo the original episode metadata while moving its cuts.
         # Only a new assessment or an unchanged playback can carry that review forward.
         supplied_review = (edited.get('metadata') or {}).get('learned_dialogue_reuse_review')
@@ -1742,16 +1743,16 @@ class Database:
         return json.loads(row['leads_json']) if row else []
 
     def activity_spans(self, project_id: str) -> dict[str, list] | None:
-        """Every measured burst ([start, end, peak]) and audible stretch ([start, end]); None when activity
-        was not measured (or was measured before these were kept)."""
+        """Every measured burst ([start, end, peak]), audible stretch and fine sound stretch ([start, end]);
+        None when activity was not measured (or was measured before these were all kept)."""
         with self.connect() as connection:
             row = connection.execute('SELECT summary_json FROM activity_measurements WHERE project_id=?',
                                      (project_id,)).fetchone()
         summary = json.loads(row['summary_json'] or '{}') if row else {}
-        bursts, audible = summary.get('busy_spans'), summary.get('audible_spans')
-        if not isinstance(bursts, list) or not isinstance(audible, list):
+        bursts, audible, sound = summary.get('busy_spans'), summary.get('audible_spans'), summary.get('sound_spans')
+        if not all(isinstance(value, list) for value in (bursts, audible, sound)):
             return None
-        return {'bursts': bursts, 'audible': audible}
+        return {'bursts': bursts, 'audible': audible, 'sound': sound}
 
     def set_episode_thumbnail(self, episode_id: str, thumbnail_path: str) -> None:
         """The thumbnail the user chose for this video (used when uploading it)."""

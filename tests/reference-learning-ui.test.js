@@ -136,7 +136,7 @@ test('pause tightening note says what was shortened and what was kept', async ()
   assert.match(html, /0\.45초보다 긴 공백을 0\.2초로/);
   assert.match(html, /2곳, 모두 2\.6초/);
   assert.match(html, /11\.1–12\.5초/);
-  assert.match(html, /화면 변화·소리가 크게 바뀐 곳 1곳/);
+  assert.match(html, /다른 소리나 화면 변화가 있는 곳 1곳/);
   assert.doesNotMatch(html, /화면 근거로 고른 구간/);
   assert.match(pauseTighteningHtml({applied: false, target_sec: 0.2, limit_sec: 0.45, reason: '재지 않아 <줄이지 않음>'}),
     /warning-text.*&lt;줄이지 않음/);
@@ -164,4 +164,19 @@ test('planned screen captions are listed with their source time and reason', asy
   assert.equal(screenCaptionPlanHtml({}), '');
   assert.match(screenCaptionPlanHtml({screen_captions_refused: [{text: '레벨 5', why: '그 컷의 대사·화면 설명에 없는 숫자·영어 낱말'}]}),
     /넣지 않은 화면 자막 1개: “레벨 5”\(그 컷의 대사·화면 설명에 없는 숫자·영어 낱말\)/);
+});
+
+test('cut tempo record shows the learned rate, the change and the jump cuts added', async () => {
+  const { cutTempoHtml } = await import('../src/reference-learning.js');
+  const html = cutTempoHtml({applied: true, learned_cuts_per_minute: 6, before_cuts: 0, before_cuts_per_minute: 0,
+    goal_cuts: 3, after_cuts: 3, after_cuts_per_minute: 6.25, removed_sec: 1.2,
+    added: [[8.45, 8.85], [14.45, 14.85], [23.45, 23.85]]});
+  assert.match(html, /배운 컷 템포: 다른 내용으로 넘어가는 컷 분당 6회/);
+  assert.match(html, /이 편집 분당 0회 → 6\.3회\. 문장 사이 공백 3곳에 점프 컷을 더했습니다\(모두 1\.2초 뺌, 원본 8\.4–8\.8초, 14\.4–14\.8초, 23\.4–23\.9초\)/);
+  assert.match(cutTempoHtml({applied: true, learned_cuts_per_minute: 6, before_cuts: 4, goal_cuts: 3, before_cuts_per_minute: 8, added: []}),
+    /이 편집 분당 8회로 이미 학습한 템포만큼 자릅니다/);
+  assert.match(cutTempoHtml({applied: true, learned_cuts_per_minute: 6, before_cuts: 0, goal_cuts: 3, before_cuts_per_minute: 0, added: [],
+    reason: '학습한 영상보다 컷이 적습니다'}), /더한 컷은 없습니다\.<br>학습한 영상보다 컷이 적습니다/);
+  assert.match(cutTempoHtml({applied: false, learned_cuts_per_minute: 6, reason: '재지 않아'}), /warning-text.*재지 않아/);
+  assert.equal(cutTempoHtml(null), '');
 });

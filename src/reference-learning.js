@@ -178,13 +178,25 @@ export function pauseTighteningHtml(record, escape = plain) {
   if (record.applied === false) return `<p class="warning-text">${escape(head)} — ${escape(record.reason || '적용하지 않았습니다.')}</p>`;
   const removed = Array.isArray(record.removed) ? record.removed : [];
   const kept = record.kept_long_pauses || {};
-  const notes = [['busy', '공백 안에서 화면 변화·소리가 크게 바뀐 곳'], ['protected', '화면 근거로 고른 구간'],
+  const notes = [['busy', '공백 안에 다른 소리나 화면 변화가 있는 곳'], ['protected', '화면 근거로 고른 구간'],
     ['short_piece', '자르면 너무 짧은 조각이 남는 곳']]
     .filter(([key]) => Number(kept[key]) > 0).map(([key, label]) => `${label} ${Number(kept[key])}곳`);
   const body = removed.length
     ? `${removed.length}곳, 모두 ${number(record.removed_sec, 1)}초를 뺐습니다(원본 ${removed.slice(0, 6).map(([a, b]) => `${number(a, 1)}–${number(b, 1)}초`).join(', ')}${removed.length > 6 ? ' 등' : ''}).`
     : '줄일 긴 공백이 없었습니다.';
   return `<p>${escape(head)} · ${escape(body)}${notes.length ? escape(` 그대로 둔 긴 공백: ${notes.join(', ')}.`) : ''}</p>`;
+}
+
+// What the edit did with the learned cut tempo (backend/pause_tightening.py tempo_episode), per episode.
+export function cutTempoHtml(record, escape = plain) {
+  if (!record || typeof record !== 'object') return '';
+  const head = `배운 컷 템포: 다른 내용으로 넘어가는 컷 분당 ${number(record.learned_cuts_per_minute, 1)}회`;
+  if (record.applied === false) return `<p class="warning-text">${escape(head)} — ${escape(record.reason || '적용하지 않았습니다.')}</p>`;
+  const added = Array.isArray(record.added) ? record.added : [];
+  const change = `이 편집 분당 ${number(record.before_cuts_per_minute, 1)}회` + (added.length
+    ? ` → ${number(record.after_cuts_per_minute, 1)}회. 문장 사이 공백 ${added.length}곳에 점프 컷을 더했습니다(모두 ${number(record.removed_sec, 1)}초 뺌, 원본 ${added.slice(0, 6).map(([a, b]) => `${number(a, 1)}–${number(b, 1)}초`).join(', ')}${added.length > 6 ? ' 등' : ''}).`
+    : (Number(record.before_cuts) >= Number(record.goal_cuts) ? '로 이미 학습한 템포만큼 자릅니다.' : '. 더한 컷은 없습니다.'));
+  return `<p>${escape(head)} · ${escape(change)}${record.reason ? `<br>${escape(record.reason)}` : ''}</p>`;
 }
 
 // Reaction/explanation captions the effect planner wrote for one episode (style_edit_plan.screen_captions).

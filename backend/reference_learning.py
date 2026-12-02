@@ -14,6 +14,8 @@ set: the user's own rules, subtitle settings and effect settings always win.
   planner is also offered each cut's start as a place for one.
 - Pauses: long silent pauses in kept speech are shortened to the measured length
   (backend/pause_tightening.py), unless the user wrote their own cut-tempo rule.
+- Cut tempo: when the edit still cuts to other content less often than the videos did, jump cuts
+  are added at pauses between transcript rows (backend/pause_tightening.py), under the same rule.
 """
 from __future__ import annotations
 
@@ -26,6 +28,8 @@ GLYPH_PER_FONT_SIZE = 0.62
 DEFAULT_FONT = 'Malgun Gothic'
 REFERENCE_HEIGHT, REFERENCE_WIDTH = 1080, 1920
 MIN_USE_PER_MINUTE = 0.2       # a cut kind or transition used less often than this is not carried over
+# Cut kinds that move to other content (backend/reference_style.py): punch-ins/outs and flashes keep it.
+CONTENT_CUT_KINDS = ('hard', 'jump', 'dissolve', 'fade_black', 'fade_white')
 EFFECTS_AT_CUT_SHARE = 0.15    # offer cut starts as sound-effect places when at least this share sat on cuts
 TEMPO_RULE = '학습한 컷 템포'
 SCREEN_RULE = '학습한 화면 자막'
@@ -330,6 +334,9 @@ def apply(style):
     pauses = learned_pauses(profile, style)
     if pauses:
         result['learned_from_videos']['pauses'] = pauses
+    tempo = learned_tempo(profile, style)
+    if tempo:
+        result['learned_from_videos']['tempo'] = tempo
     screen = learned_screen_captions(profile, style)
     if screen:
         result['learned_from_videos']['screen_captions'] = screen
@@ -364,6 +371,22 @@ def learned_pauses(profile, style):
         return None
     return {'median_sec': speech['pause_sec'],
             **({'p90_sec': speech['pause_p90_sec']} if speech.get('pause_p90_sec') is not None else {})}
+
+
+def learned_tempo(profile, style):
+    """How often the measured videos cut to other content, for the jump cuts an edit adds when it cuts less
+    often (backend/pause_tightening.py); None without measured cuts or with the user's own
+    '학습한 컷 템포' rule."""
+    cuts = (profile or {}).get('cuts') or {}
+    own = ((style or {}).get('rules') or {}).get(TEMPO_RULE)
+    per_minute = cuts.get('per_minute') or {}
+    rate = sum(float(per_minute.get(kind) or 0) for kind in CONTENT_CUT_KINDS)
+    if rate <= 0 or (isinstance(own, str) and own.strip()):
+        return None
+    tempo = {'content_cuts_per_minute': round(rate, 2)}
+    if type(cuts.get('short_shot_sec')) in (int, float):
+        tempo['short_shot_sec'] = cuts['short_shot_sec']
+    return tempo
 
 
 def describe(style):
@@ -403,6 +426,15 @@ def describe(style):
             label = f'강조 색 {value["color"]}'
         lines.append(f'{label}: ' + ('직접 정한 값이 있어 쓰지 않음' if key in settings else '다음 편집에 씀'))
     pauses = learned_pauses(profile, style)
+    tempo = learned_tempo(profile, style)
+    if tempo and pauses:
+        from .pause_tightening import MIN_PIECE_SEC
+        shortest = max(MIN_PIECE_SEC, float(tempo.get('short_shot_sec') or 0))
+        lines.append(f'컷 템포: 이 편집이 다른 내용으로 넘어가는 컷을 학습한 분당 {_number(tempo["content_cuts_per_minute"])}회보다 '
+                     f'적게 쓰면, 평균 장면 길이 {_number(60 / tempo["content_cuts_per_minute"])}초보다 긴 장면의 문장 사이 공백에서 '
+                     f'점프 컷을 더합니다(장면은 {_number(shortest, 2)}초 이상 남김, 공백이 있는 만큼만).')
+    elif tempo:
+        lines.append('컷 템포: 말 사이 공백을 재지 않아(음성 인식 필요) 컷을 더하지 않고 규칙 문장으로만 전합니다.')
     if pauses:
         from .pause_tightening import settings as pause_settings
         chosen = pause_settings(pauses)
