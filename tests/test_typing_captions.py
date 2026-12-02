@@ -90,6 +90,56 @@ class MeasureTests(unittest.TestCase):
         self.assertAlmostEqual(entrance['chars_per_sec'], 6 * FPS / 13, delta=4)
 
 
+class RealFlowFixTests(unittest.TestCase):
+    """What a measured hand-edited reference showed (2026-12-02): short typed reactions, a few corner captions
+    next to many speech captions, texture read as letters, words speech recognition missed."""
+
+    def test_a_two_letter_reaction_typed_in(self):
+        art, mask = caption_art(widths=(40, 40))
+        frames, index = [], 0
+        for _ in range(15):
+            frames.append(background(index)); index += 1
+        half = mask.copy()
+        half[:, 4 + 44:] = False
+        for _ in range(3):                    # the first letter alone for three frames
+            frames.append(compose(background(index), art, half)); index += 1
+        for _ in range(35):
+            frames.append(compose(background(index), art, mask)); index += 1
+        typed = measure(frames, box=(60, 78, 148, 102))
+        self.assertEqual(typed['kind'], 'typing')
+        # A whole caption that comes in at once is still no effect.
+        self.assertEqual(measure(clip('none'))['kind'], 'none')
+
+    def test_entrances_are_measured_in_every_region(self):
+        from backend.reference_style_worker import _entrance_choice
+        bottom = [{'start_sec': float(i), 'end_sec': i + 1.5, 'box': [400, 600, 880, 660]} for i in range(100)]
+        corner = [{'start_sec': i * 20 + 0.5, 'end_sec': i * 20 + 2.0, 'box': [1100, 40, 1240, 100]} for i in range(6)]
+        chosen = _entrance_choice(bottom + corner, 1280, 720, limit=24)
+        self.assertEqual(len(chosen), 24)
+        self.assertEqual(sum(1 for track in chosen if track['box'][1] < 200), 6)     # every corner caption
+        self.assertEqual(chosen, sorted(chosen, key=lambda track: track['start_sec']))
+
+    def test_reads_never_seen_with_confidence_are_left_out(self):
+        from backend.reference_style_worker import confident_tracks
+        kept, dropped = confident_tracks([{'text': '2K', 'score': 0.56}, {'text': '헉!', 'score': 0.99},
+                                          {'text': '굿', 'score': 0.54}, {'text': '대박', 'score': 0.7}])
+        self.assertEqual(([track['text'] for track in kept], dropped), (['헉!', '대박'], 2))
+
+    def test_a_gap_with_speech_in_it_is_not_a_pause(self):
+        step = 0.01
+        level = np.full(2000, -60.0)
+        for start, end in ((0.0, 1.0), (1.4, 2.4), (2.6, 9.0), (12.0, 13.0)):
+            level[int(start / step):int(end / step)] = -20.0        # speech; 2.6-9.0 s is speech nobody transcribed
+        words = [{'start_sec': 0.0, 'end_sec': 1.0, 'word': '하나'}, {'start_sec': 1.4, 'end_sec': 2.4, 'word': '둘'},
+                 {'start_sec': 9.5, 'end_sec': 10.0, 'word': '셋'}, {'start_sec': 12.0, 'end_sec': 13.0, 'word': '넷'}]
+        level[int(9.5 / step):int(10.0 / step)] = -20.0
+        summary = rs.speech_summary([{'start_sec': 0.0, 'end_sec': 13.0, 'text': '하나 둘 셋 넷', 'words': words}], [],
+                                    level, step)
+        # 1.0-1.4 and 10.0-12.0 are quiet: pauses. 2.4-9.5 holds speech: a missed word, not a 7 s pause.
+        self.assertEqual((summary['unheard_gaps'], summary['pause_sec']['median']), (1, 1.2))
+        self.assertNotIn('unheard_gaps', rs.speech_summary([{'start_sec': 0.0, 'end_sec': 13.0, 'text': 'x', 'words': words}], []))
+
+
 class LearnTests(unittest.TestCase):
     def style(self, entrance):
         return {'name': 's', 'category': 'c', 'reference_learning': [{'video': {'height': 1080}, 'parts': {'captions': {

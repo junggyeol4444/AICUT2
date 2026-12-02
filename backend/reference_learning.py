@@ -365,10 +365,16 @@ def learned_screen_captions(profile, style):
         return None
     look.pop('max_phrase_characters', None)
     characters = other.get('characters_p90') or other.get('characters') or 8
+    # A single Latin letter or a number alone is a misread more often than a caption ('K' on a street scene).
+    examples = [text for text in other.get('examples') or []
+                if any('\uac00' <= letter <= '\ud7a3' or '\u3131' <= letter <= '\u318e' for letter in text)
+                or (len(text) >= 3 and any(letter.isalpha() for letter in text))]
     return {'per_minute': other['per_minute'],
             'max_characters': int(min(MAX_SCREEN_CHARACTERS, max(4, round(characters * 1.2)))),
             'duration_sec': round(min(4.0, max(0.6, float(other.get('duration_sec') or 1.5))), 2),
-            'examples': list(other.get('examples') or [])[:12], 'style': look}
+            # Spread out: at least half the average spacing between them in the measured videos.
+            'min_gap_sec': round(max(3.0, 30.0 / float(other['per_minute'])), 1),
+            'examples': examples[:12], 'style': look}
 
 
 def learned_pauses(profile, style):

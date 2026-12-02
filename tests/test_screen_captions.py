@@ -16,7 +16,7 @@ def style_with_screen(per_minute=2.0, rules=None, own_subtitle=None):
              'characters': {'median': 4, 'p90': 6}, 'duration_sec': {'median': 1.2},
              'look': {'kind': 'outline', 'fill_color': '#FFFF00', 'outline_color': '#000000', 'outline_px': 5},
              'entrance': {'kind': 'pop', 'share': 1.0, 'measured': 6, 'duration_sec': 0.2, 'start_scale': 0.5},
-             'examples': ['헉!', 'ㅋㅋㅋ', '당황']}
+             'examples': ['헉!', 'ㅋㅋㅋ', 'K', '당황', '7']}
     style = {'name': '○○님', 'category': '게임', 'rules': rules or {},
              'reference_learning': [{'video': {'height': 1080, 'read_height': 1080},
                                      'parts': {'captions': {'other_captions': other}}}]}
@@ -39,6 +39,7 @@ class LearnTests(unittest.TestCase):
         screen = used['learned_from_videos']['screen_captions']
         self.assertEqual((screen['per_minute'], screen['max_characters'], screen['duration_sec']), (2.0, 7, 1.2))
         self.assertEqual(screen['examples'], ['헉!', 'ㅋㅋㅋ', '당황'])
+        self.assertEqual(screen['min_gap_sec'], 15.0)       # half the average spacing at 2 a minute
         look = screen['style']
         # Top band, right third: anchored top-right; pop entrance like the measured captions.
         self.assertEqual((look['alignment'], look['primary_color'], look['animation']), (9, '&H0000FFFF', 'pop'))
@@ -70,41 +71,69 @@ class ChoiceTests(unittest.TestCase):
 
     def test_grounded_reactions_and_explanations_are_kept(self):
         chosen, refused = self.choose(
-            {'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!', 'reason': '놀람'},
-            {'cut_index': 1, 'anchor_index': 0, 'kind': 'explanation', 'text': '레벨 3 클리어', 'reason': '결과'})
+            {'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!', 'reason': '다람쥐가 나타나 놀람'},
+            {'cut_index': 1, 'anchor_index': 0, 'kind': 'explanation', 'text': '레벨 3 클리어', 'reason': "'레벨 3 클리어했어요'를 짧게 정리"})
         self.assertEqual([(item['text'], item['kind'], item['source_start_sec']) for item in chosen],
                          [('헉!', 'reaction', 1.0), ('레벨 3 클리어', 'explanation', 11.0)])
         self.assertEqual(refused, [])
         # A word with a particle in the speech ('다람쥐가') still grounds '다람쥐 등장'.
         self.assertEqual(self.choose({'cut_index': 0, 'anchor_index': 0, 'kind': 'explanation', 'text': '다람쥐 등장',
-                                      'reason': '등장'})[0][0]['text'], '다람쥐 등장')
+                                      'reason': '다람쥐가 나타남'})[0][0]['text'], '다람쥐 등장')
 
     def test_made_up_or_badly_placed_captions_are_refused(self):
-        bad = [({'cut_index': 1, 'anchor_index': 0, 'kind': 'explanation', 'text': '레벨 30', 'reason': 'x'},
+        bad = [({'cut_index': 1, 'anchor_index': 0, 'kind': 'explanation', 'text': '레벨 30', 'reason': '이유'},
                 '그 컷의 대사·화면 설명에 없는 숫자·영어 낱말'),   # '3' was said, not '30'
-               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'explanation', 'text': '고양이 등장', 'reason': 'x'},
+               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'explanation', 'text': '고양이 등장', 'reason': '이유'},
                 '그 컷의 대사·화면 설명에 있는 말이 없는 설명'),
-               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': 'OMG', 'reason': 'x'},
+               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': 'OMG', 'reason': '이유'},
+                '한국어 글자가 아님'),            # the learned examples have no Latin-only caption
+               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': 'GG 헉', 'reason': '이유'},
                 '그 컷의 대사·화면 설명에 없는 숫자·영어 낱말'),
-               ({'cut_index': 1, 'anchor_index': 0, 'kind': 'reaction', 'text': '3', 'reason': 'x'}, '리액션에 숫자'),
-               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '너무너무너무놀랐다', 'reason': 'x'}, '8자보다 김'),
-               ({'cut_index': 0, 'anchor_index': 5, 'kind': 'reaction', 'text': '헉', 'reason': 'x'}, '그 컷에 없는 기준 번호'),
-               ({'cut_index': 7, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉', 'reason': 'x'}, '없는 컷 번호'),
-               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'title', 'text': '헉', 'reason': 'x'}, '종류·글자·이유 중 빠진 것이 있음'),
+               ({'cut_index': 1, 'anchor_index': 0, 'kind': 'reaction', 'text': '레벨 3', 'reason': '이유'}, '리액션에 숫자'),
+               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '너무너무너무놀랐다', 'reason': '이유'}, '8자보다 김'),
+               ({'cut_index': 0, 'anchor_index': 5, 'kind': 'reaction', 'text': '헉', 'reason': '이유'}, '그 컷에 없는 기준 번호'),
+               ({'cut_index': 7, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉', 'reason': '이유'}, '없는 컷 번호'),
+               ({'cut_index': 0, 'anchor_index': 0, 'kind': 'title', 'text': '헉', 'reason': '이유'}, '종류·글자·이유 중 빠진 것이 있음'),
                ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉', 'reason': ' '}, '종류·글자·이유 중 빠진 것이 있음'),
                ('헉', '컷·기준 번호가 없음')]
         for item, why in bad:
             # A refused caption is listed with why; it does not fail the edit.
             self.assertEqual(self.choose(item), ([], [{'text': item['text'] if isinstance(item, dict) else '', 'why': why}]),
                              msg=item)
-        chosen, refused = self.choose({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉', 'reason': 'a'},
-                                      {'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '오', 'reason': 'b'})
-        self.assertEqual(([item['text'] for item in chosen], refused), (['헉'], [{'text': '오', 'why': '이미 화면 자막을 넣은 컷'}]))
+        # Several in one cut are fine when they are apart; too close, the later one is left out.
+        rows = [{'start_sec': 1.0, 'end_sec': 2.0, 'text': '다람쥐'}, {'start_sec': 3.0, 'end_sec': 4.0, 'text': '고양이'},
+                {'start_sec': 9.0, 'end_sec': 10.0, 'text': '토끼'}]
+        long_cut = style_cut_evidence([{'source_start_sec': 0.0, 'source_end_sec': 12.0}], [12.0], rows, {})
+        chosen, refused = screen_caption_choices(
+            [{'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉', 'reason': '다람쥐에 놀람'},
+             {'cut_index': 0, 'anchor_index': 1, 'kind': 'reaction', 'text': '오', 'reason': '고양이에 감탄'},
+             {'cut_index': 0, 'anchor_index': 2, 'kind': 'reaction', 'text': '와', 'reason': '토끼에 감탄'}],
+            long_cut, {'max_characters': 8, 'min_gap_sec': 5.0})
+        self.assertEqual(([item['text'] for item in chosen], refused),
+                         (['헉', '와'], [{'text': '오', 'why': '다른 화면 자막과 5초 안으로 붙음'}]))
+        # With Latin-only captions among the learned examples, a Latin reaction is fine if it was said.
+        said = style_cut_evidence(self.cuts, [4.0, 4.0], [{'start_sec': 1.0, 'end_sec': 2.0, 'text': 'OMG 진짜'}], {})
+        self.assertEqual(screen_caption_choices([{'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': 'OMG',
+                                                  'reason': 'OMG 진짜에 놀람'}], said, {'max_characters': 8, 'examples': ['LOL']})[0][0]['text'],
+                         'OMG')
+        # Korean only otherwise: a small model wrote its reason in Chinese.
+        for item, why in (({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '哇', 'reason': '놀람'}, '한국어 글자가 아님'),
+                          ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!', 'reason': '反应'}, '이유가 한국어가 아님'),
+                          ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': 'wow', 'reason': '놀람'}, '한국어 글자가 아님'),
+                          # A reason that fits any moment: a small model copied the examples onto the first lines.
+                          ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!', 'reason': '반응을 표현'},
+                           '이유가 그 순간의 대사·화면과 맞지 않음'),
+                          # Only a filler word in common, or another line quoted (the second cut's).
+                          ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!', 'reason': '이런 반응을 표현'},
+                           '이유가 그 순간의 대사·화면과 맞지 않음'),
+                          ({'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction', 'text': '헉!',
+                            'reason': "'레벨 3 클리어했어요'에 나타났어요 하고 놀람"}, '이유가 그 순간의 대사·화면과 맞지 않음')):
+            self.assertEqual(self.choose(item)[1], [{'text': item['text'], 'why': why}])
         with self.assertRaises(ValueError):
             screen_caption_choices('헉', self.evidence(), self.setting)
 
     def test_effect_planner_offers_and_stores_screen_captions(self):
-        style = rl.apply(style_with_screen())
+        style = rl.apply(style_with_screen(per_minute=6.0))
         manifest = {'episodes': [{'metadata': {}, 'timeline': [dict(cut) for cut in self.cuts]}]}
         seen = {}
 
@@ -118,9 +147,9 @@ class ChoiceTests(unittest.TestCase):
         with patch('backend.local_ai.chat', side_effect=chat):
             apply_editing_style('model', manifest, self.rows, style, [], 30.0, 20.0)
         offered = seen['payload']['available_settings']['screen_captions']
-        self.assertEqual(offered['examples'], ['헉!', 'ㅋㅋㅋ', '당황'])
+        self.assertEqual((offered['examples'], offered['min_gap_sec']), (['헉!', 'ㅋㅋㅋ', '당황'], 5.0))
         self.assertNotIn('style', offered)
-        # Two cuts of 4 s = 8 s of output: 2 per minute allows at most one.
+        # Two cuts of 4 s = 8 s of output: 6 per minute allows at most one.
         self.assertEqual(seen['schema']['properties']['screen_captions']['maxItems'], 1)
         self.assertIn('never invent names, numbers', seen['instruction'])
         plan = manifest['episodes'][0]['metadata']['style_edit_plan']

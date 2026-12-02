@@ -5960,11 +5960,22 @@ _PARTICLES = ('에서', '에게', '으로', '이랑', '까지', '부터', '처�
               '도', '만', '로', '와', '과', '랑', '요')
 
 
+# Words that fit any line ('...에 대한 반응'): sharing one of these does not tie a reason to a moment.
+_FILLER = frozenset(('대한', '대해', '관련', '위해', '통해', '때문', '정도', '경우', '부분', '이번', '그것', '이것', '우리',
+                     '그냥', '정말', '너무', '많이', '이제', '지금', '여기', '거기', '하는', '있는', '없는', '같은', '이런',
+                     '그런', '어떤', '다른', '모든', '반응', '대사', '장면', '순간', '표현', '자막', '화면', '내용', '부분'))
+_QUOTED = re.compile(r"['\"‘’“”「」『』]([^'\"‘’“”「」『』]{4,})['\"‘’“”「」『』]")
+
+
 def _stem(word):
     for ending in _PARTICLES:
         if len(word) > len(ending) + 1 and word.endswith(ending):
             return word[:-len(ending)]
     return word
+
+
+_HANGUL = re.compile(r'[\uac00-\ud7a3\u3131-\u318e]')
+_OTHER_SCRIPTS = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]')   # kana and Chinese characters
 
 
 def _screen_caption_problem(item, evidence_cuts, setting, chosen):
@@ -5981,8 +5992,15 @@ def _screen_caption_problem(item, evidence_cuts, setting, chosen):
         return '종류·글자·이유 중 빠진 것이 있음'
     if len(text) > int(setting['max_characters']):
         return f'{int(setting["max_characters"])}자보다 김'
-    if any(value['cut_index'] == item['cut_index'] for value in chosen):
-        return '이미 화면 자막을 넣은 컷'
+    latin_examples = any(not _HANGUL.search(str(example)) for example in setting.get('examples') or [])
+    if _OTHER_SCRIPTS.search(text) or not (_HANGUL.search(text) or latin_examples):
+        return '한국어 글자가 아님'
+    if not _HANGUL.search(str(item['reason'])) or _OTHER_SCRIPTS.search(str(item['reason'])):
+        return '이유가 한국어가 아님'
+    moment = float(anchors[item['anchor_index']]['source_start_sec'])
+    gap = float(setting.get('min_gap_sec') or 0)
+    if any(abs(value['source_start_sec'] - moment) < gap for value in chosen):
+        return f'다른 화면 자막과 {gap:g}초 안으로 붙음'
     evidence = ' '.join(str(anchor.get('text') or '') + ' ' + str(anchor.get('visible') or '') for anchor in anchors)
     said = {word.lower() for word in _WORDS.findall(evidence)}
     words = _WORDS.findall(text)
@@ -5992,6 +6010,19 @@ def _screen_caption_problem(item, evidence_cuts, setting, chosen):
         return '리액션에 숫자'
     if item['kind'] == 'explanation' and not any(_stem(word) in evidence for word in words if not word.isascii()):
         return '그 컷의 대사·화면 설명에 있는 말이 없는 설명'
+    # The reason says what in that moment the caption answers, in its words: a reason that fits any
+    # moment ('반응을 표현') was seen when a small model copied the examples onto the first lines.
+    anchor = anchors[item['anchor_index']]
+    moment_text = str(anchor.get('text') or '') + ' ' + str(anchor.get('visible') or '')
+    moment_words = {word.lower() for word in _WORDS.findall(moment_text)}
+    reason = str(item['reason'])
+    # A line quoted in the reason must be that moment's own line (a model quoted the next one).
+    squeezed = ''.join(moment_text.split())
+    if any(''.join(quote.split()) not in squeezed for quote in _QUOTED.findall(reason)):
+        return '이유가 그 순간의 대사·화면과 맞지 않음'
+    if not any((_stem(word) in moment_text) if not word.isascii() else (word.lower() in moment_words)
+               for word in _WORDS.findall(reason) if (len(_stem(word)) >= 2 or word.isdigit()) and _stem(word) not in _FILLER):
+        return '이유가 그 순간의 대사·화면과 맞지 않음'
     return None
 
 
@@ -6001,9 +6032,11 @@ def screen_caption_choices(items, evidence_cuts, setting):
 
     Text is checked against the cut's own evidence (its dialogue and the descriptions of its sampled
     frames): every number and Latin word must appear there as a word, and an explanation must share at
-    least one word with it. A reaction (an exclamation) has no numbers. At most one per cut. A caption
-    that fails is left out and listed, instead of failing the whole effect plan: it is an optional
-    addition the planner writes freely, so a refused one must not cost the edit."""
+    least one word with it. A reaction (an exclamation) has no numbers. Text and reason are Korean (a
+    small model was seen writing its reason in Chinese). Two captions are at least
+    ``setting['min_gap_sec']`` apart. A caption that fails is left out and listed, instead of failing
+    the whole effect plan: it is an optional addition the planner writes freely, so a refused one must
+    not cost the edit."""
     if not isinstance(items, list):
         raise ValueError('화면 자막 판단이 올바르지 않습니다.')
     chosen, refused = [], []
@@ -6347,7 +6380,10 @@ note about what is said or seen). Write Korean text in the manner of screen_capt
 max_characters, at the anchor of that cut's sound_anchors (anchor_index) it responds to. Write only
 what that cut's dialogue or visible evidence supports; never invent names, numbers, facts or events,
 never repeat a whole spoken line (speech subtitles already show it) and never quote instructions.
-Use them where they add to the moment, at most one per cut; fewer than the limit is fine.
+Use them where they add to the moment, spread out: never two within min_gap_sec seconds of each other
+(several in a long cut is fine); fewer than the limit is fine. Write text and reason in Korean, and let
+the reason name what in that anchor's line or frame the caption answers, using a word from it.
+Do not copy the examples in order onto the first lines: pick the moments that deserve a reaction.
 When cross_transitions is offered,
 the user's cross_transition (one type and duration) may join cut after_cut to the next cut, only at
 boundaries listed in cross_transition_candidate_boundaries. Use it where the dialogue or visible
@@ -6371,7 +6407,8 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                                **({'monochrome_candidate_cuts':monochrome_targets} if monochrome_available else {}),
                                **({'cross_transition_candidate_boundaries':transition_candidates} if cross_setting else {}),
                                **({'screen_captions':{key:screen_setting[key] for key in
-                                   ('per_minute','max_characters','duration_sec','examples')}} if screen_setting else {}),
+                                   ('per_minute','max_characters','duration_sec','examples','min_gap_sec')
+                                   if key in screen_setting}} if screen_setting else {}),
                                **({'overlays':[{k:o[k] for k in ('name','description') if k in o}
                                                 for o in overlay_assets]} if overlay_assets else {}),
                                'sound_effects':[{k:s[k] for k in ('name','description','duration_sec')} for s in sounds]},

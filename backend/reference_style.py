@@ -691,8 +691,8 @@ def _typing(reveals, fps):
     The caption counts as settled from the first frame after which every frame shows all its text
     strips. Each frame of the run just before shows the caption drawn from its left edge up to some
     strip and nothing after it; that drawn share (weighted by the strips' edge energy, about the share
-    of the letters) only grows, takes at least three different values (several letters) and starts at
-    most at 60%. The speed is the slope of the drawn share over time, fitted together with the settled
+    of the letters) only grows over at least two frames and starts at most at 70% (one value held over
+    them is enough when it is at most 60%). The speed is the slope of the drawn share over time, fitted together with the settled
     frame, so a run cut off by the start of the measured window still gives it."""
     complete = [profile for profile in reveals[-5:] if len(profile) == TYPING_STRIPS]
     if len(complete) < 3:
@@ -729,7 +729,9 @@ def _typing(reveals, fps):
         later = share
     run = run[::-1]
     values = [share for _, share in run]
-    if len(run) < 3 or len(set(values)) < 3 or min(values) > 0.6:
+    # A two-letter reaction ('헉!') typed at 10 letters a second shows its first letter alone for three
+    # frames: one partial share held over two frames or more is enough when it is at most 60%.
+    if (len(run) < 2 or min(values) > 0.7 or (len(set(values)) < 2 and values[0] > 0.6)):
         return None
     slope = float(np.polyfit(np.array([position / fps for position, _ in run] + [index / fps]),
                              np.array(values + [1.0]), 1)[0])
@@ -1317,17 +1319,42 @@ def caption_summary(tracks, duration_sec, frame_width, frame_height, transcript)
     return result
 
 
-def speech_summary(transcript, cut_times):
-    """Pauses left between words in the finished video, and whether cuts fall in pauses or mid-speech."""
+PAUSE_DROP_DB = 6.0   # a gap between recognized words is a pause only when the sound drops this much
+
+
+def _heard_gap(level, step, a, b):
+    """True when the sound between two recognized words is PAUSE_DROP_DB below the two words themselves.
+
+    Speech recognition leaves out words now and then (a gap of several seconds with speech in it) and its
+    word times can be off; a pause is where the voice actually stops. With music under the speech the
+    level still drops by the voice's share."""
+    def frames(start, end):
+        first, last = int(start / step), int(end / step)
+        return level[max(0, first):max(first + 1, min(len(level), last))]
+    gap = frames(a['end_sec'], b['start_sec'])
+    words = np.concatenate([frames(a['start_sec'], a['end_sec']), frames(b['start_sec'], b['end_sec'])])
+    if not len(gap) or not len(words):
+        return True
+    return float(np.median(gap)) <= float(np.median(words)) - PAUSE_DROP_DB
+
+
+def speech_summary(transcript, cut_times, level=None, step=None):
+    """Pauses left between words in the finished video, and whether cuts fall in pauses or mid-speech.
+
+    ``level`` (dBFS every ``step`` seconds) checks each gap: one without a drop in sound is a word speech
+    recognition missed, not a pause (counted as ``unheard_gaps``)."""
     words = sorted(_words(transcript), key=lambda word: word['start_sec'])
     if not words:
         return None
-    pauses = [b['start_sec'] - a['end_sec'] for a, b in zip(words, words[1:]) if b['start_sec'] > a['end_sec']]
+    gaps = [(a, b) for a, b in zip(words, words[1:]) if b['start_sec'] > a['end_sec']]
+    heard = [(a, b) for a, b in gaps if level is None or not step or _heard_gap(level, step, a, b)]
+    pauses = [b['start_sec'] - a['end_sec'] for a, b in heard]
     inside = sum(1 for cut in cut_times if any(w['start_sec'] + 0.05 < cut < w['end_sec'] - 0.05 for w in words))
     return {'words': len(words),
             'pause_sec': {'median': _percentile(pauses, .5), 'p90': _percentile(pauses, .9)} if pauses else None,
             'long_pause_share': round(sum(1 for p in pauses if p >= 0.5) / len(pauses), 3) if pauses else None,
-            'cuts_inside_words_share': round(inside / len(cut_times), 3) if cut_times else None}
+            'cuts_inside_words_share': round(inside / len(cut_times), 3) if cut_times else None,
+            **({'unheard_gaps': len(gaps) - len(heard)} if level is not None and step else {})}
 
 
 def effect_summary(effects, duration_sec):

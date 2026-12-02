@@ -198,10 +198,22 @@ def caption_pass(request, size, reader_models):
         track['score'] = best['score']
         track['lines'] = [{'box': [round(v, 1) for v in line['box']], 'text': line['text']} for line in best['lines']]
         track['box'] = [round(v, 1) for v in track['box']]
+    tracks, dropped = confident_tracks(tracks)
+    request.setdefault('_notes', {})['low_score_reads'] = dropped
     return tracks, rate
 
 
+def confident_tracks(tracks):
+    """Reads seen at least once with MIN_TRACK_SCORE confidence, and how many were left out.
+
+    Texture read as letters: on a measured street scene '2K'/'K' scored 0.50-0.60 next to captions
+    scored 0.87 and more."""
+    kept = [track for track in tracks if track['score'] >= MIN_TRACK_SCORE]
+    return kept, len(tracks) - len(kept)
+
+
 MAX_ENTRANCES = 24
+MIN_TRACK_SCORE = 0.7      # a text read never seen with at least this confidence is not counted as a caption
 
 
 def _clip(ffmpeg, path, start, length, scale, crop):
@@ -221,6 +233,31 @@ def _clip(ffmpeg, path, start, length, scale, crop):
             for offset in range(0, len(raw) - size + 1, size)]
 
 
+def _entrance_choice(tracks, width, height, limit=None):
+    """Up to MAX_ENTRANCES captions spread over the screen regions captions used, then over time.
+
+    Taking them evenly over time alone left a few reaction captions in a corner unmeasured next to
+    a hundred speech captions at the bottom: each region now gets its turn."""
+    limit = MAX_ENTRANCES if limit is None else limit
+    if len(tracks) <= limit:
+        return list(tracks)
+    _, owners = caption_regions(tracks, width, height)
+    regions = {}
+    for track, owner in zip(tracks, owners):
+        regions.setdefault(owner, []).append(track)
+    queues = sorted(regions.values(), key=len)
+    shares, left = [], limit
+    for position, queue in enumerate(queues):
+        share = min(len(queue), left // (len(queues) - position))
+        shares.append(share)
+        left -= share
+    chosen = []
+    for queue, share in zip(queues, shares):
+        step = len(queue) / share if share else 0
+        chosen += [queue[int(index * step)] for index in range(share)]
+    return sorted(chosen, key=lambda track: track['start_sec'])
+
+
 def entrance_pass(request, tracks, size):
     """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / fade / typing / none).
 
@@ -230,10 +267,7 @@ def entrance_pass(request, tracks, size):
     import numpy as np
     width, height = size
     fps = float(request.get('frame_rate') or 30.0)
-    chosen = [track for track in tracks if track['end_sec'] - track['start_sec'] >= 1.0]
-    if len(chosen) > MAX_ENTRANCES:
-        step = len(chosen) / MAX_ENTRANCES
-        chosen = [chosen[int(index * step)] for index in range(MAX_ENTRANCES)]
+    chosen = _entrance_choice([track for track in tracks if track['end_sec'] - track['start_sec'] >= 1.0], width, height)
     for count, track in enumerate(chosen):
         x0, y0, x1, y1 = track['box']
         box_height = max(4.0, y1 - y0)
@@ -363,7 +397,7 @@ def sound_pass(request):
     candidates = rs.effect_candidates(onsets)[:MAX_SCORED_ONSETS]
     progress(f'갑자기 커진 소리 {len(onsets)}곳, 효과음으로 보이는 소리 {len(candidates)}곳')
     if not sound.get('enabled') or not candidates:
-        return onsets, candidates, None
+        return onsets, candidates, None, level
     processor, model = load_audio_model({'model_download_directory': sound.get('model_directory', ''),
                                          'allow_audio_model_download': bool(sound.get('allow_download'))})
     if sound.get('device') == 'cuda':
@@ -386,7 +420,7 @@ def sound_pass(request):
             order = np.argsort(-row)
             rankings.append([{'key': keys[index], 'score': round(float(row[index]), 3)} for index in order[:3]])
         progress(f'효과음 종류 비교 {min(len(candidates), start + 16)}/{len(candidates)}')
-    return onsets, candidates, rankings
+    return onsets, candidates, rankings, level
 
 
 def analyze(request):
@@ -423,23 +457,26 @@ def analyze(request):
     cuts = cut_result['cuts']
     cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
     effects = None
-    onsets = []
+    onsets, level = [], None
     if request.get('has_audio'):
         mark = time.time()
-        onsets, candidates, rankings = sound_pass(request)
+        onsets, candidates, rankings, level = sound_pass(request)
         starts = [track['start_sec'] for track in tracks]
         effects = rs.sound_effects(candidates, rankings, transcript, cut_times, starts)
         if rankings is None:
             limitations.append('소리 모델 없이 측정해 효과음 종류는 고르지 않았습니다(위치만 셌습니다).')
         timings['sound_sec'] = round(time.time() - mark, 1)
     captions = rs.caption_summary(tracks, duration, width, height, transcript)
+    dropped = (request.get('_notes') or {}).get('low_score_reads')
+    if dropped:
+        limitations.append(f'읽기 확신이 {MIN_TRACK_SCORE} 미만인 글자 {dropped}곳(화면 무늬를 글자로 읽은 것 등)은 자막으로 세지 않았습니다.')
     if not transcript:
         limitations.append('음성 인식 결과가 없어 말 자막과 다른 자막을 나누지 못했습니다.')
     limitations += [
         '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다.',
         '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과는 1초 넘게 나온 자막 '
         '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
-        '내려오기·페이드·없음으로 나눴습니다(타자 효과 등은 그 밖). 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
+        '내려오기·페이드·타자(한 글자씩)·없음으로 나눴습니다. 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
         % (sample_rate or 0, MAX_ENTRANCES),
         '글자 크기는 채움 글자의 높이이고 글꼴은 알 수 없습니다.',
         '효과음은 주변보다 8dB 이상 갑자기 커진 소리입니다. 말소리만큼 작은 효과음은 놓치고, 영상 속 실제 소리(문 닫힘 등)도 효과음으로 셀 수 있습니다. '
@@ -457,7 +494,7 @@ def analyze(request):
         'captions': {**captions,
                      'events': [{key: track.get(key) for key in ('start_sec', 'end_sec', 'text', 'box', 'look', 'speech_share',
                                                                'speech_offset_sec', 'score', 'entrance')} for track in tracks][:600]},
-        'speech': rs.speech_summary(transcript, cut_times),
+        'speech': rs.speech_summary(transcript, cut_times, level, rs.ONSET_HOP / rs.SOUND_RATE if level is not None else None),
         'sound_effects': {**(rs.effect_summary(effects, duration) or {}), 'sudden_sounds': len(onsets),
                           'events': (effects or [])[:300]} if request.get('has_audio') else None,
         'limitations': limitations,
