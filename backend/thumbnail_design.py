@@ -6,6 +6,9 @@ fixed preset, not a judgement of what happens in the scene, so the user picks
 the draft. Text is the user's own words; nothing is generated. Each draft is a
 1280x720 JPEG: the frame cropped to 16:9, a darkened panel for legibility and
 the text drawn by libass (the same renderer as burned-in subtitles).
+
+The layout is mirrored when its text panel would cover the main person (found by the framing detector the
+user turned on for the project; no model is downloaded here) or, after that, where the picture moves.
 """
 from __future__ import annotations
 
@@ -218,6 +221,16 @@ def compose_command(ffmpeg, video, seconds, ass_path, design, layout, output, fo
             '-vf', graph, '-q:v', '2', str(output)]
 
 
+def to_thumbnail(x, y, size=None):
+    """A 0-1 point of the whole video picture in the thumbnail's 0-1 coordinates.
+
+    The frame is scaled to cover 1280x720 and cropped in the middle, so points can fall outside 0-1."""
+    width, height = size if size and all(size) else (WIDTH, HEIGHT)
+    scale = max(WIDTH / width, HEIGHT / height)
+    return ((x * width * scale - (width * scale - WIDTH) / 2) / WIDTH,
+            (y * height * scale - (height * scale - HEIGHT) / 2) / HEIGHT)
+
+
 def moving_point(ffmpeg, video, seconds, duration, size=None, runner: Callable = subprocess.run):
     """Where the picture moves around a frame time (±1 s), in thumbnail coordinates, or None."""
     from .motion_focus import MotionFocusError, choose_motion_focus, movement, read_gray_frames
@@ -229,16 +242,76 @@ def moving_point(ffmpeg, video, seconds, duration, size=None, runner: Callable =
     point, _ = choose_motion_focus(*movement(frames))
     if not point:
         return None
-    width, height = size if size and all(size) else (WIDTH, HEIGHT)
-    # The frame is scaled to cover 1280x720 and cropped in the middle.
-    scale = max(WIDTH / width, HEIGHT / height)
-    x = (point['x'] * width * scale - (width * scale - WIDTH) / 2) / WIDTH
-    y = (point['y'] * height * scale - (height * scale - HEIGHT) / 2) / HEIGHT
+    x, y = to_thumbnail(point['x'], point['y'], size)
     return {'x': round(x, 4), 'y': round(y, 4)} if 0 <= x <= 1 and 0 <= y <= 1 else None
 
 
+# Upright people have their head at the top of the detector's box, so the point kept clear of text is the
+# middle of the box's upper third (lying or upside-down people are not handled).
+HEAD_SHARE = 1 / 3
+
+
+def person_points(people, size=None):
+    """Detected people in thumbnail coordinates, biggest first: the middle of each box's upper third, the
+    box clipped to the thumbnail and its share of the thumbnail area.
+
+    ``people`` is ``[{'score', 'box'}]`` with boxes as 0-1 of the whole video picture. People whose point
+    lies outside the 16:9 crop are left out."""
+    result = []
+    for person in people or ():
+        box = person['box']
+        x, y = to_thumbnail(box['x'] + box['width'] / 2, box['y'] + box['height'] * HEAD_SHARE / 2, size)
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            continue
+        x0, y0 = to_thumbnail(box['x'], box['y'], size)
+        x1, y1 = to_thumbnail(box['x'] + box['width'], box['y'] + box['height'], size)
+        x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(1.0, x1), min(1.0, y1)
+        result.append({'x': round(x, 4), 'y': round(y, 4),
+                       'box': {'x': round(x0, 4), 'y': round(y0, 4), 'width': round(x1 - x0, 4),
+                               'height': round(y1 - y0, 4)},
+                       'area': round((x1 - x0) * (y1 - y0), 4)})
+    return sorted(result, key=lambda item: -item['area'])
+
+
+def layout_cost(design, layout, people, motion):
+    """(share of the picture taken by the people whose point the panel covers, whether it covers the motion)."""
+    return (round(sum(person['area'] for person in people if covers(design, layout, person)), 4),
+            bool(motion and covers(design, layout, motion)))
+
+
+def choose_layout(design, layout, people, motion):
+    """Keep the layout unless the mirrored one covers less of what should stay visible.
+
+    People come first: the mirrored layout is used when it covers fewer (smaller) people; on a tie, when it
+    uncovers the moving picture. Returns (layout, the layout it replaced or None, 'person'/'motion'/None)."""
+    mine, other = layout_cost(design, layout, people, motion), layout_cost(design, OPPOSITE[layout], people, motion)
+    if other < mine:
+        return OPPOSITE[layout], layout, 'person' if other[0] < mine[0] else 'motion'
+    return layout, None, None
+
+
+PERSON_CHECK_OFF = '프로젝트에서 인물 위치 찾기를 켜지 않아 사람 위치는 보지 않았습니다.'
+
+
+def find_frame_people(find_people, times):
+    """Run the optional person finder; a failure leaves the drafts to the moving-picture check."""
+    if find_people is None:
+        return {}, {'used': False, 'reason': PERSON_CHECK_OFF}
+    try:
+        measured = find_people(times)
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        return {}, {'used': False, 'reason': '사람 위치를 찾지 못해 움직임만 보고 배치했습니다: ' + str(error)[-300:]}
+    people = measured.get('people') or {}
+    return people, {'used': True, 'model': measured.get('model'), 'frames': len(times),
+                    'frames_with_person': sum(1 for time in times if people.get(time)),
+                    'limitation': measured.get('limitation')}
+
+
 def make_drafts(video, duration, request, output_directory, *, runner: Callable = subprocess.run,
-                ffmpeg=None, fonts_dir=None, size=None):
+                ffmpeg=None, fonts_dir=None, size=None, find_people: Callable | None = None):
+    """``find_people(times)`` optionally returns ``{'people': {time: [{'score', 'box'}, ...]}, ...}`` for
+    the chosen frame times (the user's framing detector); people found there are kept clear of text
+    before the moving picture is."""
     design = validate_design(request)
     ffmpeg = ffmpeg or find_tool('ffmpeg')
     if not ffmpeg:
@@ -259,14 +332,14 @@ def make_drafts(video, duration, request, output_directory, *, runner: Callable 
     stamp = len(list(output.glob('draft-*.jpg')))
     drafts = []
     points = {}
-    for index in range(design['count']):
-        seconds = frames[index % len(frames)]
+    times = [frames[index % len(frames)] for index in range(design['count'])]
+    people, person_check = find_frame_people(find_people, list(dict.fromkeys(times)))
+    for index, seconds in enumerate(times):
         layout = design['layouts'][index % len(design['layouts'])]
         if seconds not in points:
             points[seconds] = moving_point(ffmpeg, video, seconds, duration, size, runner)
-        point, adjusted_from = points[seconds], None
-        if point and covers(design, layout, point) and not covers(design, OPPOSITE[layout], point):
-            adjusted_from, layout = layout, OPPOSITE[layout]
+        point, persons = points[seconds], person_points(people.get(seconds), size)
+        layout, adjusted_from, basis = choose_layout(design, layout, persons, point)
         number = stamp + index + 1
         ass_path, image = output / f'draft-{number:03d}.ass', output / f'draft-{number:03d}.jpg'
         ass_path.write_text(thumbnail_ass(design, layout), encoding='utf-8-sig')
@@ -277,10 +350,14 @@ def make_drafts(video, duration, request, output_directory, *, runner: Callable 
         drafts.append({'path': str(image), 'time_sec': seconds, 'layout': layout,
                        'layout_name': LAYOUT_NAMES[layout], 'picture_score': scores[seconds],
                        **({'moving_point': point} if point else {}),
-                       **({'layout_adjusted_from': adjusted_from} if adjusted_from else {})})
+                       **({'people': persons,
+                           'people_covered': sum(1 for item in persons if covers(design, layout, item))}
+                          if persons else {}),
+                       **({'layout_adjusted_from': adjusted_from, 'layout_adjusted_basis': basis}
+                          if adjusted_from else {})})
     return {'drafts': drafts, 'design': {key: design[key] for key in
             ('lines', 'highlight', 'font_name', 'text_color', 'highlight_color')},
-            'basis': 'picture_quality_preset'}
+            'basis': 'picture_quality_preset', 'person_check': person_check}
 
 
 def draft_preview(path, directory):

@@ -36,6 +36,8 @@ STEADY_MIN_CUTS = 3
 STEADY_IOU = 0.5
 STEADY_MIN_HEIGHT = 0.12
 SAMPLE_FRACTIONS = (0.25, 0.5, 0.75)
+# A cut may name its own frame times instead (thumbnail frames: one exact picture each).
+MAX_SAMPLE_TIMES = 5
 LIMITATION = ('사람 형태를 찾는 모델의 위치 추정입니다. 누구인지 확인하지 않으며, 그림체 캐릭터·작은 페이스캠·'
               '여러 사람이 있는 화면에서는 다른 대상을 고르거나 찾지 못할 수 있습니다. 여러 컷에서 같은 자리에 '
               '계속 잡히는 대상(아바타·페이스캠)을 우선하므로, 화면에 계속 떠 있는 다른 그림도 그렇게 잡힐 수 있습니다.')
@@ -157,6 +159,18 @@ def select_boxes(frames, places, min_score):
     return [[box for box in boxes if box[0] >= min_score] for boxes in frames], False
 
 
+def visible_people(boxes, places, min_score):
+    """Every person in one picture who should stay visible: confident boxes and steady-subject boxes."""
+    return [box for box in boxes if box[0] >= min_score
+            or (box[0] >= STEADY_MIN_SCORE and any(_iou(box, place) >= STEADY_IOU for place in places))]
+
+
+def box_row(box):
+    score, x0, y0, x1, y1 = box
+    return {'score': round(score, 4),
+            'box': {'x': round(x0, 6), 'y': round(y0, 6), 'width': round(x1 - x0, 6), 'height': round(y1 - y0, 6)}}
+
+
 def choose_focus(per_frame):
     """Pick the main person: the largest confident box in each frame, then the median."""
     chosen = []
@@ -189,7 +203,15 @@ def load_cuts(path):
         if (type(values[0]) is not int or any(type(value) not in (int, float) or not math.isfinite(value)
                                               for value in values[1:]) or values[1] < 0 or values[2] <= values[1]):
             raise ValueError('인물 위치 입력 컷의 번호나 시각이 올바르지 않습니다.')
-        result.append({'index': values[0], 'start_sec': float(values[1]), 'end_sec': float(values[2])})
+        cut = {'index': values[0], 'start_sec': float(values[1]), 'end_sec': float(values[2])}
+        times = item.get('times')
+        if times is not None:
+            if (not isinstance(times, list) or not 1 <= len(times) <= MAX_SAMPLE_TIMES
+                    or any(type(time) not in (int, float) or not math.isfinite(time)
+                           or not cut['start_sec'] <= time <= cut['end_sec'] for time in times)):
+                raise ValueError('인물 위치 입력의 화면 시각이 올바르지 않습니다.')
+            cut['times'] = [float(time) for time in times]
+        result.append(cut)
     return result
 
 
@@ -199,16 +221,22 @@ def measure_detail(cuts, read, detect, min_score=DEFAULT_MIN_SCORE):
     ``detect`` must keep boxes down to ``min(STEADY_MIN_SCORE, min_score)``. Returns (rows, places)."""
     detected = []
     for cut in cuts:
-        frames = [read(time) for time in sample_times(cut['start_sec'], cut['end_sec'])]
+        times = cut.get('times') or sample_times(cut['start_sec'], cut['end_sec'])
+        frames = [read(time) for time in times]
         detected.append((len(frames), detect(frames)))
     places = steady_places([frames for _, frames in detected])
     output = []
     for cut, (count, frames) in zip(cuts, detected):
         chosen, steady = select_boxes(frames, places, min_score)
         focus = choose_focus(chosen)
-        output.append({'index': cut['index'], 'focus': focus, 'sampled_frames': count,
-                       'frames_with_person': sum(bool(boxes) for boxes in chosen),
-                       'steady_subject': bool(steady and focus)})
+        row = {'index': cut['index'], 'focus': focus, 'sampled_frames': count,
+               'frames_with_person': sum(bool(boxes) for boxes in chosen),
+               'steady_subject': bool(steady and focus)}
+        if cut.get('times'):
+            # Named pictures (thumbnail frames) also list everyone visible, not only the main person.
+            row['people_per_frame'] = [[box_row(box) for box in visible_people(boxes, places, min_score)]
+                                       for boxes in frames]
+        output.append(row)
     return output, places
 
 

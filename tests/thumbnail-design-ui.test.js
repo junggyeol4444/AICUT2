@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { thumbnailDesignHtml, thumbnailDraftPayload, thumbnailDraftsHtml, thumbnailUploadButton } from '../src/thumbnail-design.js';
+import { personCheckText, thumbnailDesignHtml, thumbnailDraftPayload, thumbnailDraftsHtml, thumbnailUploadButton } from '../src/thumbnail-design.js';
 import { api } from '../src/api.js';
 
 const escape = value => String(value ?? '').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -31,4 +31,19 @@ test('drafts list escapes labels, the panel starts with every layout and upload 
   assert.equal(typeof api.thumbnailDrafts, 'function');
   assert.equal(typeof api.chooseThumbnail, 'function');
   assert.equal(typeof api.uploadThumbnail, 'function');
+});
+
+test('drafts say whether a person or the moving picture moved the text, and what the person check did', () => {
+  const base = {data_url:'d', layout_name:'오른쪽 글자판', time_sec:2, path:'x', layout_adjusted_from:'left_panel'};
+  assert.match(thumbnailDraftsHtml([{...base, layout_adjusted_basis:'person'}], escape), /인물을 피해 배치를 바꿈/);
+  assert.match(thumbnailDraftsHtml([{...base, layout_adjusted_basis:'motion'}], escape), /움직이는 곳을 피해/);
+  assert.match(thumbnailDraftsHtml([base], escape), /움직이는 곳을 피해/);
+  assert.doesNotMatch(thumbnailDraftsHtml([{...base, layout_adjusted_from:undefined}], escape), /피해/);
+  const two = thumbnailDraftsHtml([{...base, layout_adjusted_basis:'person', people:[{}, {}], people_covered:1}], escape);
+  assert.match(two, /찾은 인물 2명 중 1명은 글자판 아래/);
+  assert.doesNotMatch(thumbnailDraftsHtml([{...base, people:[{}], people_covered:0}], escape), /글자판 아래/);
+  assert.equal(personCheckText({used:true, frames:3, frames_with_person:1}), '인물 위치: 장면 3곳 중 1곳에서 사람을 찾았습니다.');
+  assert.equal(personCheckText({used:false, reason:'켜지 않아'}), '켜지 않아');
+  assert.equal(personCheckText(undefined), '');
+  assert.match(thumbnailDesignHtml(), /인물 위치 찾기/);
 });

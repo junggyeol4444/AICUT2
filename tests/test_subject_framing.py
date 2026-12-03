@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from backend import framing_worker
 from backend.environment import framing_options, merge_run_options, shorts_options
-from backend.framing import FramingError, apply_focus, framing_request, measure_framing
+from backend.framing import FramingError, apply_focus, framing_request, measure_frame_people, measure_framing
 
 
 class WorkerLogicTest(unittest.TestCase):
@@ -83,6 +83,45 @@ class WorkerLogicTest(unittest.TestCase):
         self.assertEqual([row['focus'] for row in rows], [None, None])
         self.assertEqual(framing_worker.DEFAULT_MIN_SCORE, 0.7)
 
+    def test_a_cut_can_name_its_own_frame_times(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cuts.json'
+
+            def load(cut):
+                path.write_text(json.dumps({'cuts': [cut]}), encoding='utf-8')
+                return framing_worker.load_cuts(path)
+            self.assertEqual(load({'index': 0, 'start_sec': 1.5, 'end_sec': 2.5, 'times': [2]}),
+                             [{'index': 0, 'start_sec': 1.5, 'end_sec': 2.5, 'times': [2.0]}])
+            for times in ([], [3.0], [True], ['2'], [2.0] * 6, 2.0):
+                with self.assertRaises(ValueError, msg=times):
+                    load({'index': 0, 'start_sec': 1.5, 'end_sec': 2.5, 'times': times})
+        seen = []
+        rows = framing_worker.measure([{'index': 4, 'start_sec': 9.5, 'end_sec': 10.5, 'times': [10.0]}],
+                                      lambda time: seen.append(time) or time,
+                                      lambda frames: [[(0.9, .1, .2, .3, .8), (0.75, .6, .3, .7, .6),
+                                                       (0.4, .8, .1, .9, .2)] for _ in frames])
+        self.assertEqual(seen, [10.0])
+        self.assertEqual(rows[0]['sampled_frames'], 1)
+        self.assertAlmostEqual(rows[0]['focus']['x'], 0.2)
+        # Named pictures list everyone confident, not only the main person; weak boxes are left out.
+        self.assertEqual(rows[0]['people_per_frame'], [[
+            {'score': 0.9, 'box': {'x': 0.1, 'y': 0.2, 'width': 0.2, 'height': 0.6}},
+            {'score': 0.75, 'box': {'x': 0.6, 'y': 0.3, 'width': 0.1, 'height': 0.3}}]])
+        # Sampled cuts do not carry the list.
+        rows = framing_worker.measure([{'index': 0, 'start_sec': 1.0, 'end_sec': 2.0}], lambda time: time,
+                                      lambda frames: [[] for _ in frames])
+        self.assertNotIn('people_per_frame', rows[0])
+
+    def test_named_pictures_keep_the_steady_subject_with_other_people(self):
+        avatar = (0.4, 0.7, 0.5, 0.95, 1.0)
+        guest = (0.85, 0.1, 0.2, 0.4, 0.9)
+        cuts = [{'index': index, 'start_sec': index * 10.0, 'end_sec': index * 10.0 + 1,
+                 'times': [index * 10.0 + 0.5]} for index in range(3)]
+        rows, places = framing_worker.measure_detail(
+            cuts, lambda time: time, lambda frames: [[avatar] + ([guest] if frames[0] > 20 else []) for _ in frames])
+        self.assertEqual(len(places), 1)
+        self.assertEqual([len(row['people_per_frame'][0]) for row in rows], [1, 1, 2])
+
     def test_model_is_never_downloaded_without_permission(self):
         with tempfile.TemporaryDirectory() as directory:
             name, options = framing_worker.model_source(directory, False)
@@ -128,6 +167,56 @@ class RunnerTest(unittest.TestCase):
                 measure_framing(['w'], '/v.mp4', self.timeline, directory,
                                 lambda *_a, **_k: SimpleNamespace(returncode=1, stderr='모델 없음'))
         self.assertEqual(framing_request(self.timeline)[1], {'index': 2, 'start_sec': 6.0, 'end_sec': 8.0})
+
+
+class FramePeopleTest(unittest.TestCase):
+    def test_frame_times_are_measured_one_picture_each_without_downloading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            seen = {}
+
+            def runner(command, **options):
+                seen['command'], seen['options'] = command, options
+                request = json.loads(Path(command[command.index('--cuts') + 1]).read_text(encoding='utf-8'))
+                seen['cuts'] = request['cuts']
+                Path(command[command.index('--output') + 1]).write_text(json.dumps({'model': 'detector', 'cuts': [
+                    {'index': 0, 'focus': None, 'people_per_frame': [[]]},
+                    {'index': 1, 'focus': {'x': .7, 'y': .4, 'basis': 'person_detection',
+                                           'box': {'x': .6, 'y': .2, 'width': .2, 'height': .6}},
+                     'people_per_frame': [[{'score': 0.9, 'box': {'x': .6, 'y': .2, 'width': .2, 'height': .6}},
+                                           {'score': 0.8, 'box': {'x': .1, 'y': .3, 'width': .1, 'height': .3}}]]}]}),
+                    encoding='utf-8')
+                return SimpleNamespace(returncode=0, stderr='')
+            measured = measure_frame_people(['python', 'framing_worker.py', '--allow-download'], '/out.mp4',
+                                            [0.2, 6.5, 6.5], directory, runner)
+            self.assertNotIn('--allow-download', seen['command'])
+            self.assertEqual(seen['options']['timeout'], 600)
+            self.assertEqual(seen['cuts'], [{'index': 0, 'start_sec': 0.0, 'end_sec': 0.7, 'times': [0.2]},
+                                            {'index': 1, 'start_sec': 6.0, 'end_sec': 7.0, 'times': [6.5]}])
+            self.assertEqual(measured['people'][0.2], [])
+            self.assertEqual(measured['people'][6.5], [
+                {'score': 0.9, 'box': {'x': .6, 'y': .2, 'width': .2, 'height': .6}},
+                {'score': 0.8, 'box': {'x': .1, 'y': .3, 'width': .1, 'height': .3}}])
+            self.assertEqual(measured['model'], 'detector')
+
+            def missing_list(command, **_):
+                Path(command[command.index('--output') + 1]).write_text(json.dumps({'cuts': [
+                    {'index': 0, 'focus': None}]}), encoding='utf-8')
+                return SimpleNamespace(returncode=0, stderr='')
+            with self.assertRaises(FramingError):
+                measure_frame_people(['w'], '/out.mp4', [1.0], directory, missing_list)
+
+            def outside(command, **_):
+                Path(command[command.index('--output') + 1]).write_text(json.dumps({'cuts': [
+                    {'index': 0, 'focus': None, 'people_per_frame': [[{'score': 0.9, 'box': {
+                        'x': .9, 'y': .2, 'width': .3, 'height': .5}}]]}]}), encoding='utf-8')
+                return SimpleNamespace(returncode=0, stderr='')
+            with self.assertRaises(FramingError):
+                measure_frame_people(['w'], '/out.mp4', [1.0], directory, outside)
+            with self.assertRaises(FramingError):
+                measure_frame_people(['w'], '/out.mp4', [], directory, runner)
+            with self.assertRaises(FramingError):
+                measure_frame_people(['w'], '/out.mp4', [1.0], directory,
+                                     lambda *_a, **_k: SimpleNamespace(returncode=1, stderr='지정한 모델 폴더에 인물 위치 모델이 없습니다.'))
 
 
 class OptionsTest(unittest.TestCase):

@@ -4,7 +4,7 @@ const COLOR = /^#[0-9a-f]{6}$/i;
 
 export function thumbnailDesignHtml() {
   return `<details class="thumbnail-design" data-thumbnail-design><summary>썸네일 만들기</summary>
-    <p>위에서 고른 저장된 영상에서 선명하고 대비가 뚜렷한 장면을 골라 입력한 문구를 얹습니다. 장면 앞뒤 1초에 움직임이 한쪽에 몰려 있으면 글자판이 그곳을 가리지 않게 반대쪽 배치(아래↔위, 왼쪽↔오른쪽)로 바꿉니다. 장면 내용은 판단하지 않으니 시안을 보고 고르세요.</p>
+    <p>위에서 고른 저장된 영상에서 선명하고 대비가 뚜렷한 장면을 골라 입력한 문구를 얹습니다. 프로젝트를 만들 때 '인물 위치 찾기'를 켰다면 같은 모델로 시안 장면의 주 인물을 찾아, 글자판이 그 사람(인물 상자 위쪽)을 덮으면 반대쪽 배치(아래↔위, 왼쪽↔오른쪽)로 바꿉니다. 여기서는 모델을 내려받지 않습니다. 사람을 덮지 않을 때는 장면 앞뒤 1초에 움직임이 한쪽에 몰린 곳을 피합니다. 장면 내용은 판단하지 않으니 시안을 보고 고르세요.</p>
     <label>썸네일 문구 (3줄 이하, 한 줄 24자 이하)<textarea name="thumb_text" rows="3" maxlength="80"></textarea></label>
     <label>강조할 말 (선택, 문구 안에 그대로 있는 말)<input name="thumb_highlight" maxlength="24"></label>
     <label>글꼴 이름<input name="thumb_font" value="Malgun Gothic" maxlength="100"></label>
@@ -36,11 +36,26 @@ export function thumbnailDraftPayload(fields, excludeSec = []) {
     highlight_color: fields.highlightColor.toUpperCase(), layouts, count, exclude_sec: [...excludeSec]};
 }
 
+function adjustedText(draft) {
+  const moved = !draft.layout_adjusted_from ? ''
+    : draft.layout_adjusted_basis === 'person' ? ' · 인물을 피해 배치를 바꿈' : ' · 움직이는 곳을 피해 배치를 바꿈';
+  const people = Array.isArray(draft.people) ? draft.people.length : 0;
+  const covered = Number(draft.people_covered) || 0;
+  return moved + (covered ? ` · 찾은 인물 ${people}명 중 ${covered}명은 글자판 아래` : '');
+}
+
 export function thumbnailDraftsHtml(drafts, escape) {
   return `<div class="thumbnail-drafts">${drafts.map((draft, index) => `<label class="thumbnail-draft">
     <input type="radio" name="thumb_choice" value="${index}" ${index === 0 ? 'checked' : ''}>
     <img src="${escape(draft.data_url)}" alt="썸네일 시안 ${index + 1}" width="320" height="180">
-    <span>${index + 1}. ${escape(draft.layout_name)} · 영상 ${escape(Number(draft.time_sec).toFixed(1))}초 장면${draft.layout_adjusted_from ? ' · 움직이는 곳을 피해 배치를 바꿈' : ''}</span></label>`).join('')}</div>`;
+    <span>${index + 1}. ${escape(draft.layout_name)} · 영상 ${escape(Number(draft.time_sec).toFixed(1))}초 장면${adjustedText(draft)}</span></label>`).join('')}</div>`;
+}
+
+// What the person check did for these drafts (plain text; shown in the panel message).
+export function personCheckText(check) {
+  if (!check) return '';
+  if (!check.used) return String(check.reason || '');
+  return `인물 위치: 장면 ${Number(check.frames) || 0}곳 중 ${Number(check.frames_with_person) || 0}곳에서 사람을 찾았습니다.`;
 }
 
 export function thumbnailUploadButton(job) {
@@ -84,7 +99,7 @@ export function bindThumbnailDesign(root, api, episodeId, escape, onChosen = () 
       used = [...used, ...drafts.map(draft => draft.time_sec)];
       list.innerHTML = thumbnailDraftsHtml(drafts, escape);
       again.hidden = choose.hidden = !drafts.length;
-      message.textContent = `시안 ${drafts.length}개를 만들었습니다. 화면 선명도·대비 기준으로 고른 장면이며 내용 판단은 아닙니다.`;
+      message.textContent = `시안 ${drafts.length}개를 만들었습니다. 화면 선명도·대비 기준으로 고른 장면이며 내용 판단은 아닙니다. ${personCheckText(result.person_check)}`.trim();
     } catch (error) { message.textContent = error.message; }
     finally { busy = false; }
   };

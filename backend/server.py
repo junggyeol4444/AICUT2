@@ -824,7 +824,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                     raise ValueError('저장된 영상 파일이 없습니다. 먼저 영상을 저장하세요.')
                 folder = Path(self.runtime.readiness_storage) / episode_id / 'thumbnail-drafts'
                 info = probe_media(video)
-                result = make_drafts(video, info.duration_sec, payload, folder, size=(info.width, info.height))
+                # The person detector the user turned on for this project (never downloads here).
+                options = self.runtime.database.run_options(episode['project_id'])
+                framing_command = (options.get('framing_executable')
+                                   if options.get('framing_detection') is not False else None)
+                find_people = None
+                if framing_command:
+                    from .framing import measure_frame_people
+                    find_people = lambda times: measure_frame_people(framing_command, video, times, folder / 'people')
+                result = make_drafts(video, info.duration_sec, payload, folder, size=(info.width, info.height),
+                                     find_people=find_people)
                 for draft in result['drafts']:
                     draft['data_url'] = draft_preview(draft['path'], folder)
                 self.json({'episode_id': episode_id, **result})

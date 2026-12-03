@@ -17,10 +17,13 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.thumbnail_design import (HEIGHT, WIDTH, ThumbnailDesignError, choose_frames, covers, draft_preview,
-                                      frame_score, make_drafts, moving_point, thumbnail_ass, validate_design)
+from backend.framing import FramingError
+from backend.thumbnail_design import (HEIGHT, WIDTH, ThumbnailDesignError, choose_frames, choose_layout, covers,
+                                      draft_preview, frame_score, make_drafts, moving_point, person_points,
+                                      thumbnail_ass, validate_design)
 
 FONT = 'Noto Sans CJK KR'
 
@@ -129,6 +132,113 @@ class SubjectAvoidingLayoutTests(unittest.TestCase):
             self.assertEqual(moving_point('ffmpeg', 'v.mp4', 5, 10, (1920, 1080)), {'x': 0.5, 'y': 0.1})
 
 
+def person(x, y, width, height, score=0.9):
+    return {'score': score, 'box': {'x': x, 'y': y, 'width': width, 'height': height}}
+
+
+class PersonAvoidingLayoutTests(unittest.TestCase):
+    design = validate_design({'text': '역대급\n반전 엔딩'})
+
+    def test_people_come_before_the_moving_picture(self):
+        left = person_points([person(0.1, 0.2, 0.3, 0.7)])
+        right_motion = {'x': 0.8, 'y': 0.5}
+        # Text on the left would cover the person: mirrored, even though the motion is on the right.
+        self.assertEqual(choose_layout(self.design, 'left_panel', left, right_motion),
+                         ('right_panel', 'left_panel', 'person'))
+        # Text on the right covers only the motion; mirroring would cover the person, so it stays.
+        self.assertEqual(choose_layout(self.design, 'right_panel', left, right_motion), ('right_panel', None, None))
+        # Without people the moving picture decides, as before.
+        self.assertEqual(choose_layout(self.design, 'right_panel', [], right_motion),
+                         ('left_panel', 'right_panel', 'motion'))
+        self.assertEqual(choose_layout(self.design, 'bottom_band', [], None), ('bottom_band', None, None))
+
+    def test_with_people_on_both_sides_the_smaller_one_is_covered(self):
+        couple = person_points([person(0.65, 0.4, 0.2, 0.5), person(0.05, 0.15, 0.45, 0.8)])
+        self.assertEqual([item['area'] for item in couple], [0.36, 0.1])
+        self.assertEqual(choose_layout(self.design, 'left_panel', couple, None), ('right_panel', 'left_panel', 'person'))
+        self.assertEqual(choose_layout(self.design, 'right_panel', couple, None), ('right_panel', None, None))
+        # When both bands cover the same people, the moving picture decides.
+        tall = validate_design({'text': '가\n나\n다'})
+        middle = person_points([person(0.4, 0.3, 0.2, 0.6)])
+        self.assertTrue(covers(tall, 'top_title', middle[0]) and covers(tall, 'bottom_band', middle[0]))
+        self.assertEqual(choose_layout(tall, 'top_title', middle, {'x': 0.5, 'y': 0.1}),
+                         ('bottom_band', 'top_title', 'motion'))
+
+    def test_person_points_are_the_top_of_each_box_inside_the_crop(self):
+        point = person_points([person(0.1, 0.3, 0.3, 0.6)], (1920, 1080))[0]
+        self.assertEqual(point, {'x': 0.25, 'y': 0.4, 'box': {'x': 0.1, 'y': 0.3, 'width': 0.3, 'height': 0.6},
+                                 'area': 0.18})
+        # A portrait frame keeps only its middle band (y 0.342-0.658 of the picture); a person near the top
+        # (head point y 0.05 + 0.2/6 ≈ 0.083) lies outside it.
+        self.assertEqual(person_points([person(0.1, 0.05, 0.3, 0.2)], (1080, 1920)), [])
+        point = person_points([person(0.3, 0.3, 0.4, 0.6)], (1080, 1920))[0]
+        self.assertAlmostEqual(point['x'], 0.5)
+        self.assertAlmostEqual(point['y'], (0.4 * 1920 * (1280 / 1080) - (1920 * (1280 / 1080) - 720) / 2) / 720, 3)
+        # The box is clipped to the thumbnail.
+        self.assertEqual(point['box']['y'], 0.0)
+        self.assertEqual(point['box']['height'], 1.0)
+        self.assertEqual(person_points(None), [])
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and subprocess.run(['fc-list', FONT], capture_output=True, text=True).stdout,
+                     'FFmpeg or the Korean test font is missing')
+class RealPersonAvoidingTests(unittest.TestCase):
+    def video(self, root):
+        # A plain picture with a moving object in the lower left.
+        video = root / 'object.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=0x305070:s=640x360:r=25:d=8',
+                        '-f', 'lavfi', '-i', 'testsrc2=s=120x90:r=25:d=8', '-filter_complex',
+                        "[0][1]overlay=x='30+mod(t*40,120)':y=250", '-c:v', 'libx264', '-preset', 'ultrafast',
+                        '-pix_fmt', 'yuv420p', str(video)], check=True)
+        return video
+
+    def test_text_moves_off_a_found_person_before_the_moving_picture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            asked = []
+
+            def find_people(times):
+                asked.append(list(times))
+                # A person standing on the right half of every chosen frame.
+                return {'model': 'detector', 'people': {time: [person(0.6, 0.1, 0.3, 0.85)] for time in times}}
+            result = make_drafts(self.video(root), 8.0, {'text': '역대급\n반전', 'font_name': FONT, 'count': 2,
+                                                          'layouts': ['right_panel', 'left_panel']},
+                                 root / 'drafts', ffmpeg='ffmpeg', size=(640, 360), find_people=find_people)
+            drafts = result['drafts']
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(len(asked[0]), len(set(asked[0])))
+            # Right panel → left (the person is on the right), although the motion is on the left.
+            self.assertEqual([d['layout'] for d in drafts], ['left_panel', 'left_panel'])
+            self.assertEqual(drafts[0]['layout_adjusted_from'], 'right_panel')
+            self.assertEqual(drafts[0]['layout_adjusted_basis'], 'person')
+            self.assertNotIn('layout_adjusted_from', drafts[1])
+            self.assertTrue(all(d['people'][0]['x'] > 0.5 and d['moving_point']['x'] < 0.5 for d in drafts))
+            self.assertEqual([d['people_covered'] for d in drafts], [0, 0])
+            self.assertEqual(result['person_check']['used'], True)
+            self.assertEqual(result['person_check']['frames_with_person'], result['person_check']['frames'])
+            white = rgb(drafts[0]['path']).min(axis=2) > 235
+            self.assertGreater(white[:, :WIDTH // 2].sum(), 2000)
+            self.assertLess(white[:, WIDTH // 2:].sum(), 200)
+
+    def test_a_failed_person_check_leaves_the_motion_rule(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def broken(times):
+                raise FramingError('지정한 모델 폴더에 인물 위치 모델이 없습니다.')
+            result = make_drafts(self.video(root), 8.0, {'text': '역대급', 'font_name': FONT, 'count': 1,
+                                                          'layouts': ['left_panel']},
+                                 root / 'drafts', ffmpeg='ffmpeg', size=(640, 360), find_people=broken)
+            self.assertFalse(result['person_check']['used'])
+            self.assertIn('모델이 없습니다', result['person_check']['reason'])
+            self.assertEqual(result['drafts'][0]['layout'], 'right_panel')
+            self.assertEqual(result['drafts'][0]['layout_adjusted_basis'], 'motion')
+            off = make_drafts(self.video(root), 8.0, {'text': '역대급', 'font_name': FONT, 'count': 1,
+                                                       'layouts': ['top_title']},
+                              root / 'drafts2', ffmpeg='ffmpeg', size=(640, 360))
+            self.assertEqual(off['person_check'], {'used': False, 'reason': '프로젝트에서 인물 위치 찾기를 켜지 않아 사람 위치는 보지 않았습니다.'})
+
+
 @unittest.skipUnless(shutil.which('ffmpeg') and subprocess.run(['fc-list', FONT], capture_output=True, text=True).stdout,
                      'FFmpeg or the Korean test font is missing')
 class RealSubjectAvoidingTests(unittest.TestCase):
@@ -190,6 +300,33 @@ class ThumbnailApiTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as error:
                     post(f'/episodes/{episode_id}/thumbnail-drafts', {'text': '문구'})
                 self.assertEqual(error.exception.code, 400)
+                # With a saved video, the project's person detector is handed to the drafts only when it is on.
+                video = root / 'out.mp4'
+                video.write_bytes(b'video')
+                database.complete_episode_render(episode_id, str(video), {}, style_plan_applied=False)
+                from backend import framing, media, thumbnail_design
+                given = []
+
+                def drafts_stub(video_path, duration, payload, folder, *, size=None, find_people=None):
+                    given.append(find_people)
+                    return {'drafts': [], 'person_check': {'used': False, 'reason': 'x'}}
+                measured = []
+                with patch.object(thumbnail_design, 'make_drafts', drafts_stub), \
+                        patch.object(media, 'probe_media',
+                                     return_value=SimpleNamespace(duration_sec=8.0, width=1920, height=1080)), \
+                        patch.object(framing, 'measure_frame_people',
+                                     side_effect=lambda command, path, times, folder: measured.append(
+                                         (command, path, times)) or {'people': {}}):
+                    post(f'/episodes/{episode_id}/thumbnail-drafts', {'text': '문구'})
+                    self.assertIsNone(given[-1])
+                    database.run_options(project, {'framing_detection': True,
+                                                   'framing_executable': ['python', 'framing_worker.py']})
+                    post(f'/episodes/{episode_id}/thumbnail-drafts', {'text': '문구'})
+                    given[-1]([1.5])
+                    self.assertEqual(measured, [(['python', 'framing_worker.py'], str(video), [1.5])])
+                    database.run_options(project, {'framing_detection': False})
+                    post(f'/episodes/{episode_id}/thumbnail-drafts', {'text': '문구'})
+                    self.assertIsNone(given[-1])
             finally:
                 server.shutdown()
                 thread.join()
