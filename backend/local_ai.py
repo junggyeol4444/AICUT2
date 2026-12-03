@@ -6354,6 +6354,9 @@ cut_start anchors are the moment a cut begins (the picture change); use them onl
 rules place on cuts (for example a whoosh), never as evidence of what happens in the cut.
 Select only user-provided sounds whose purpose and learned examples fit that evidence. Effects are optional;
 do not add one to every line, invent sounds, repeat a placement, or change speech timing.
+When available_settings.sound_effects_with_captions is given, the learned videos put that share of their
+effects where a caption came on screen: a sound effect at the same cut_index and anchor_index as one of
+your screen_captions plays as that caption appears. Pair them only where the sound suits the caption.
 When learning_effect_catalog is nonempty, return learning_decisions for every reference ID.
 PLANNED must cite actual returned effect list entries using kind and zero-based index.
 Only audio observations may cite music or sounds; measured fades cite fades; measured dissolves or
@@ -6411,7 +6414,10 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                                    if key in screen_setting}} if screen_setting else {}),
                                **({'overlays':[{k:o[k] for k in ('name','description') if k in o}
                                                 for o in overlay_assets]} if overlay_assets else {}),
-                               'sound_effects':[{k:s[k] for k in ('name','description','duration_sec')} for s in sounds]},
+                               'sound_effects':[{k:s[k] for k in ('name','description','duration_sec')} for s in sounds],
+                               **({'sound_effects_with_captions':(style.get('learned_from_videos') or {})['effects_at_captions']}
+                                  if sounds and screen_setting and (style.get('learned_from_videos') or {}).get('effects_at_captions')
+                                  else {})},
                            'reviewed_editing_examples': examples or [],
                            'learning_effect_catalog':learning_catalog,
                            'production_knowledge':episode['metadata'].get('production_knowledge',[]),
@@ -6564,6 +6570,12 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                                                    evidence_cuts, screen_setting)
             if written:
                 plan['screen_captions']=written
+                # A sound effect on the same moment plays as the caption appears.
+                for cue in plan.get('sound_effect_cues', []):
+                    moment = evidence_cuts[cue['cut_index']]['sound_anchors'][cue['anchor_index']]['source_start_sec']
+                    paired = next((item['text'] for item in written if item['source_start_sec'] == moment), None)
+                    if paired is not None:
+                        cue['with_screen_caption'] = paired
             if refused:
                 plan['screen_captions_refused']=refused
             joined=[]

@@ -25,3 +25,12 @@ test('sound names and model reasons are escaped; missing usage is rejected',()=>
   const inputs=fields();inputs.find(e=>e.dataset.soundField==='description').value='';
   assert.throws(()=>soundEffectsPayload({querySelectorAll:()=>[{querySelectorAll:()=>inputs}]}),/사용할 상황/);
 });
+
+test('a sound effect that comes with a screen caption says so', async () => {
+  const { soundEffectPlanHtml } = await import('../src/sound-effects.js');
+  const html = soundEffectPlanHtml({sound_effect_cues: [
+    {name: '뿅', start_sec: 1, end_sec: 1.4, reason: '다람쥐 등장', with_screen_caption: '헉!'},
+    {name: '뿅', start_sec: 5, end_sec: 5.4, reason: '레벨'}]});
+  assert.match(html, /완성 영상 1\.00–1\.40초 · 화면 자막 “헉!”과 함께<br>다람쥐 등장/);
+  assert.doesNotMatch(html.split('<p>')[2], /화면 자막/);
+});

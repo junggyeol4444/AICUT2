@@ -340,6 +340,9 @@ def apply(style):
         'videos': profile['videos'],
         'effects_at_cuts': (effects.get('at_cut_share') or 0) >= EFFECTS_AT_CUT_SHARE,
     }
+    if (effects.get('at_caption_share') or 0) >= EFFECTS_AT_CUT_SHARE:
+        # The measured videos put this share of their effects where a caption came on screen.
+        result['learned_from_videos']['effects_at_captions'] = round(float(effects['at_caption_share']), 2)
     pauses = learned_pauses(profile, style)
     if pauses:
         result['learned_from_videos']['pauses'] = pauses
@@ -386,6 +389,10 @@ def learned_pauses(profile, style):
         return None
     return {'median_sec': speech['pause_sec'],
             **({'p90_sec': speech['pause_p90_sec']} if speech.get('pause_p90_sec') is not None else {})}
+
+
+def settings_sounds(style):
+    return bool(((style or {}).get('render_settings') or {}).get('sound_effects'))
 
 
 def learned_tempo(profile, style):
@@ -442,6 +449,12 @@ def describe(style):
             label = f'강조 색 {value["color"]}'
         lines.append(f'{label}: ' + ('직접 정한 값이 있어 쓰지 않음' if key in settings else '다음 편집에 씀'))
     pauses = learned_pauses(profile, style)
+    effects = (profile or {}).get('sound_effects') or {}
+    if (effects.get('at_caption_share') or 0) >= EFFECTS_AT_CUT_SHARE:
+        state = ('효과 기획 AI가 화면 자막과 같은 순간에 효과음을 넣을 수 있습니다' if settings_sounds(style)
+                 else '편집법에 효과음 파일이 없어 넣지 못합니다')
+        lines.append(f'자막과 효과음: 학습한 영상은 효과음의 {round(effects["at_caption_share"] * 100)}%를 자막이 나올 때 '
+                     f'넣었습니다. {state}(화면 자막을 만들 때).')
     tempo = learned_tempo(profile, style)
     if tempo and pauses:
         from .pause_tightening import MIN_PIECE_SEC

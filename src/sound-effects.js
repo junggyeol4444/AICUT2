@@ -11,7 +11,7 @@ export function soundEffectsHtml(sounds = []) {
 export function soundEffectPlanHtml(plan) {
   const sounds=plan?.sound_effect_cues || [];
   if(!sounds.length)return '';
-  return `<div class="output-path-label">효과음 편집 계획</div>${sounds.map(sound=>`<p><b>${escape(sound.name)}</b> · 완성 영상 ${Number(sound.start_sec).toFixed(2)}–${Number(sound.end_sec).toFixed(2)}초<br>${escape(sound.reason)}</p>`).join('')}`;
+  return `<div class="output-path-label">효과음 편집 계획</div>${sounds.map(sound=>`<p><b>${escape(sound.name)}</b> · 완성 영상 ${Number(sound.start_sec).toFixed(2)}–${Number(sound.end_sec).toFixed(2)}초${sound.with_screen_caption?` · 화면 자막 “${escape(sound.with_screen_caption)}”과 함께`:''}<br>${escape(sound.reason)}</p>`).join('')}`;
 }
 export function soundEffectsPayload(panel, validate = true) {
   return [...panel.querySelectorAll('[data-sound-row]')].map(row=>{

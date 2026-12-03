@@ -67,7 +67,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(used['subtitle_style'], own_subtitle)
         self.assertEqual(used['render_settings']['zoom_ratio'], 1.1)
         self.assertEqual(used['render_settings']['cross_transition']['type'], 'cross_dissolve')
-        self.assertEqual(used['learned_from_videos'], {'videos': 1, 'effects_at_cuts': True})
+        self.assertEqual(used['learned_from_videos'], {'videos': 1, 'effects_at_cuts': True, 'effects_at_captions': 0.3})
         lines = rl.describe(style)
         self.assertTrue(any('직접 쓴 규칙이 우선' in line for line in lines))
         self.assertTrue(any('확대 배율 1.3배: 직접 정한 값이 있어 쓰지 않음' in line for line in lines))
