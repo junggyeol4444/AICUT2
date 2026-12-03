@@ -200,6 +200,17 @@ export function cutTempoHtml(record, escape = plain) {
   return `<p>${escape(head)} · ${escape(change)}${record.reason ? `<br>${escape(record.reason)}` : ''}</p>`;
 }
 
+// Pieces zoomed between jump cuts by the learned punch-in tempo (backend/pause_tightening.py punch_in_episode).
+export function punchInHtml(record, escape = plain) {
+  if (!record || typeof record !== 'object') return '';
+  const zoomed = Array.isArray(record.zoomed) ? record.zoomed : [];
+  const head = `배운 확대 컷: 화면 크기 바뀜 분당 ${number(record.learned_per_minute, 1)}회, ${number(record.zoom, 2)}배`;
+  const body = zoomed.length
+    ? `점프 컷 사이 ${zoomed.length}곳을 확대했습니다(원본 ${zoomed.slice(0, 6).map(([a, b]) => `${number(a, 1)}–${number(b, 1)}초`).join(', ')}${zoomed.length > 6 ? ' 등' : ''}, 크기 바뀜 ${Number(record.changes) || 0}번).`
+    : '확대할 점프 컷 사이 장면이 없었습니다.';
+  return `<p>${escape(head)} · ${escape(body)}${record.reason ? `<br>${escape(record.reason)}` : ''}</p>`;
+}
+
 // Reaction/explanation captions the effect planner wrote for one episode (style_edit_plan.screen_captions).
 export function screenCaptionPlanHtml(plan, escape = plain) {
   const items = Array.isArray(plan?.screen_captions) ? plan.screen_captions : [];

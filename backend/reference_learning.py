@@ -349,6 +349,9 @@ def apply(style):
     tempo = learned_tempo(profile, style)
     if tempo:
         result['learned_from_videos']['tempo'] = tempo
+    punch_ins = learned_punch_ins(profile, style)
+    if punch_ins:
+        result['learned_from_videos']['punch_ins'] = punch_ins
     screen = learned_screen_captions(profile, style)
     if screen:
         result['learned_from_videos']['screen_captions'] = screen
@@ -389,6 +392,25 @@ def learned_pauses(profile, style):
         return None
     return {'median_sec': speech['pause_sec'],
             **({'p90_sec': speech['pause_p90_sec']} if speech.get('pause_p90_sec') is not None else {})}
+
+
+PUNCH_RULE = '학습한 확대 컷'
+
+
+def learned_punch_ins(profile, style):
+    """How often the measured videos changed the framing by punching in or out on the same picture, and the
+    zoom, for the pieces between jump cuts an edit zooms (backend/pause_tightening.py punch_in_episode);
+    None when rare, without a zoom, or when the user set their own zoom ratio or '학습한 확대 컷' rule."""
+    cuts = (profile or {}).get('cuts') or {}
+    per_minute = cuts.get('per_minute') or {}
+    rate = float(per_minute.get('punch_in') or 0) + float(per_minute.get('punch_out') or 0)
+    zoom = cuts.get('punch_in_zoom')
+    own_rule = ((style or {}).get('rules') or {}).get(PUNCH_RULE)
+    if (float(per_minute.get('punch_in') or 0) < MIN_USE_PER_MINUTE or type(zoom) not in (int, float) or zoom <= 1
+            or ((style or {}).get('render_settings') or {}).get('zoom_ratio') is not None
+            or (isinstance(own_rule, str) and own_rule.strip())):
+        return None
+    return {'per_minute': round(rate, 2), 'zoom': round(min(1.5, float(zoom)), 2)}
 
 
 def settings_sounds(style):
@@ -455,6 +477,11 @@ def describe(style):
                  else '편집법에 효과음 파일이 없어 넣지 못합니다')
         lines.append(f'자막과 효과음: 학습한 영상은 효과음의 {round(effects["at_caption_share"] * 100)}%를 자막이 나올 때 '
                      f'넣었습니다. {state}(화면 자막을 만들 때).')
+    punch_ins = learned_punch_ins(profile, style)
+    if punch_ins:
+        lines.append(f'확대 컷: 같은 장면이 점프 컷으로 이어지는 곳에서 한 조각씩 걸러 {_number(punch_ins["zoom"], 2)}배로 확대해 '
+                     f'화면 크기가 분당 {_number(punch_ins["per_minute"])}회 정도 바뀌게 합니다(1초보다 짧은 조각 제외, '
+                     f'이때 효과 기획 AI는 확대 컷을 따로 고르지 않음).')
     tempo = learned_tempo(profile, style)
     if tempo and pauses:
         from .pause_tightening import MIN_PIECE_SEC

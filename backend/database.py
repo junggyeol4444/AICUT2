@@ -1266,7 +1266,7 @@ class Database:
         if 'learning_effect_application' not in (edited.get('metadata') or {}):
             metadata.pop('learning_effect_application', None)
         # So do the records of pauses shortened and jump cuts added in the replaced cuts.
-        for key in ('pause_tightening', 'cut_tempo'):
+        for key in ('pause_tightening', 'cut_tempo', 'punch_in_tempo'):
             if key not in (edited.get('metadata') or {}):
                 metadata.pop(key, None)
         # Mixed re-edits may echo the original episode metadata while moving its cuts.

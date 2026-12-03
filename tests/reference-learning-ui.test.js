@@ -191,3 +191,12 @@ test('typing entrances are named with their speed and can be chosen in the style
   assert.match(html, /<option value="typing" selected>한 글자씩 나타나기\(타자, 초당 글자 수 필요\)<\/option>/);
   assert.match(html, /타자 속도\(초당 글자 수\)<input type="number" step="any" data-editor-subtitle="typing_cps" value="12">/);
 });
+
+test('punch-in record shows the learned rate, the zoom and the zoomed pieces', async () => {
+  const { punchInHtml } = await import('../src/reference-learning.js');
+  const html = punchInHtml({learned_per_minute: 4, zoom: 1.25, goal_changes: 4, changes: 4, zoomed: [[10.4, 20], [110.5, 115]]});
+  assert.match(html, /배운 확대 컷: 화면 크기 바뀜 분당 4회, 1\.25배 · 점프 컷 사이 2곳을 확대했습니다\(원본 10\.4–20초, 110\.5–115초, 크기 바뀜 4번\)/);
+  assert.match(punchInHtml({learned_per_minute: 6, zoom: 1.3, changes: 0, zoomed: [], reason: '확대가 적습니다'}),
+    /확대할 점프 컷 사이 장면이 없었습니다\.<br>확대가 적습니다/);
+  assert.equal(punchInHtml(undefined), '');
+});

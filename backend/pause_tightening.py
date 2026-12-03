@@ -353,12 +353,79 @@ def tempo_episode(episode, rows, pauses, tempo, busy_spans):
     return record
 
 
+PUNCH_MAX_GAP_SEC = 10.0     # kept cuts this close in the source show the same scene: the cut between is a jump cut
+PUNCH_MIN_PIECE_SEC = 1.0    # a zoomed piece shorter than this flickers
+
+
+def punch_in_episode(episode, punch_ins):
+    """Zoom pieces between jump cuts like the measured videos did (in place). Returns metadata['punch_in_tempo'].
+
+    ``punch_ins`` is {'per_minute', 'zoom'} from backend/reference_learning.py: how often the framing
+    changed by a punch-in or out on the same picture, and how far. Kept cuts less than PUNCH_MAX_GAP_SEC
+    apart in the source form a run of one scene; every second piece of a run is a candidate (wide,
+    close, wide, ...), as editors cut a talking shot. Candidates are taken evenly over the edit until
+    the framing changes about as often as learned (a zoomed piece inside a run changes it twice)."""
+    metadata = episode.setdefault('metadata', {})
+    rate = (punch_ins or {}).get('per_minute') if isinstance(punch_ins, dict) else None
+    zoom = (punch_ins or {}).get('zoom') if isinstance(punch_ins, dict) else None
+    if (type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0 or type(zoom) not in (int, float)
+            or not 1.0 < zoom <= 1.5):
+        metadata.pop('punch_in_tempo', None)
+        return None
+    sequence = _sequence(metadata, episode)
+    timeline = episode['timeline']
+    kept = [index for index, cut in enumerate(timeline) if cut.get('pacing_mode') != 'CUT']
+    minutes = sum(float(timeline[index]['source_end_sec']) - float(timeline[index]['source_start_sec']) for index in kept) / 60
+    if minutes <= 0 or sequence is False:
+        metadata.pop('punch_in_tempo', None)
+        return None
+    goal = round(rate * minutes)
+    runs, current = [], []
+    for index in kept:
+        cut = timeline[index]
+        speech = _speech_cut(cut, sequence[index] if sequence else None)
+        if current and speech and 0 < float(cut['source_start_sec']) - float(timeline[current[-1]]['source_end_sec']) <= PUNCH_MAX_GAP_SEC:
+            current.append(index)
+            continue
+        if current:
+            runs.append(current)
+        current = [index] if speech else []
+    if current:
+        runs.append(current)
+    candidates = [(index, 1 if position == len(run) - 1 else 2) for run in runs for position, index in enumerate(run)
+                  if position % 2 == 1 and float(timeline[index]['source_end_sec']) - float(timeline[index]['source_start_sec'])
+                  >= PUNCH_MIN_PIECE_SEC and (timeline[index].get('visual_effect') or {}).get('type') != 'zoom']
+    record = {'basis': 'learned_reference_punch_ins', 'learned_per_minute': round(float(rate), 2), 'zoom': round(float(zoom), 2),
+              'goal_changes': goal}
+    chosen, changes = [], 0
+    if goal > 0 and candidates:
+        wanted = min(len(candidates), max(1, math.ceil(goal / 2)))
+        picks = sorted({int((order + 0.5) * len(candidates) / wanted) for order in range(wanted)})
+        for pick in picks:
+            if changes >= goal:
+                break
+            index, count = candidates[pick]
+            chosen.append(index)
+            changes += count
+    for index in chosen:
+        cut = timeline[index]
+        cut['visual_effect'] = {**(cut.get('visual_effect') or {}), 'type': 'zoom', 'ratio': round(float(zoom), 2),
+                                'reason': '학습한 확대 컷 템포'}
+    record.update(applied=True, zoomed=[[timeline[index]['source_start_sec'], timeline[index]['source_end_sec']] for index in chosen],
+                  changes=changes)
+    if changes < goal:
+        record['reason'] = '점프 컷 사이의 장면이 모자라 학습한 영상보다 확대가 적습니다(1초보다 짧은 조각은 확대하지 않음).'
+    metadata['punch_in_tempo'] = record
+    return record
+
+
 def apply(episodes, rows, style, busy_spans):
-    """Tighten every episode with the style's learned pauses, then bring its cut tempo up to the learned one
-    (each a no-op without the learned values)."""
+    """Tighten every episode with the style's learned pauses, bring its cut tempo up to the learned one,
+    then zoom pieces between jump cuts as the learned videos did (each a no-op without the learned values)."""
     learned = (style or {}).get('learned_from_videos') or {}
     records = []
     for episode in episodes:
         records.append(tighten_episode(episode, rows, learned.get('pauses'), busy_spans))
         tempo_episode(episode, rows, learned.get('pauses'), learned.get('tempo'), busy_spans)
+        punch_in_episode(episode, learned.get('punch_ins'))
     return records

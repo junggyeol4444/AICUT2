@@ -6212,6 +6212,8 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                 for reference in learning_catalog.values()]
     if can_plan:
         for episode in manifest['episodes']:
+            # The learned punch-in tempo already zoomed pieces between jump cuts: no second set of zooms.
+            zoom_here=zoom_available and not (episode['metadata'].get('punch_in_tempo') or {}).get('zoomed')
             # Model indexes, cue offsets, and render indexes all refer to the
             # same retained playback order. Preserve the full timeline and
             # repeated occurrences, but never plan effects for discarded cuts.
@@ -6237,7 +6239,7 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
             screen_cuts=[cut['cut_index'] for cut in evidence_cuts if any(
                 anchor.get('visible') or str(anchor.get('text') or '').strip() for anchor in cut['sound_anchors'])]
             screen_available=bool(screen_setting) and bool(screen_cuts)
-            if not (settings.get('bgm_path') or settings.get('sound_effects') or any(fade_targets.values()) or zoom_available
+            if not (settings.get('bgm_path') or settings.get('sound_effects') or any(fade_targets.values()) or zoom_here
                     or monochrome_available or color_grade or overlay_assets or speed_available or transition_candidates
                     or emphasis_available or screen_available):
                 # A volume without a music file, a 1x zoom, or a fade too long
@@ -6260,7 +6262,7 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                     'last_cut': {'type': 'integer', 'enum': list(range(len(cuts)))},
                     'reason': {'type': 'string'}}, 'required': ['first_cut', 'last_cut', 'reason'], 'additionalProperties': False}},
                 'fade_in_cuts': cut_array(fade_targets['fade_in_cuts']), 'fade_out_cuts': cut_array(fade_targets['fade_out_cuts']),
-                'zoom_cuts': cut_array(list(range(len(cuts))) if zoom_available else [])},
+                'zoom_cuts': cut_array(list(range(len(cuts))) if zoom_here else [])},
                 'required': ['music_ranges', 'fade_in_cuts', 'fade_out_cuts', 'zoom_cuts'], 'additionalProperties': False}
             if not settings.get('bgm_path'):
                 effect_schema['properties']['music_ranges']['maxItems'] = 0
@@ -6307,7 +6309,7 @@ def apply_editing_style(model, manifest, rows, style, examples=None, frame_rate=
                 if settings.get('bgm_path'): available_effects.add('music_ranges')
                 if sounds: available_effects.add('sound_effects')
                 available_effects.update(kind for kind, targets in fade_targets.items() if targets)
-                if zoom_available: available_effects.add('zoom_cuts')
+                if zoom_here: available_effects.add('zoom_cuts')
                 if transition_candidates: available_effects.add('cross_transitions')
                 if speed_available: available_effects.add('slow_motion_cuts')
             if sounds:
@@ -6522,7 +6524,7 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                     index(value)
                     if key.startswith('fade_') and value not in fade_targets[key]:
                         raise ValueError('화면 페이드가 선택한 컷 길이에 맞지 않습니다.')
-                    if key == 'zoom_cuts' and not zoom_available:
+                    if key == 'zoom_cuts' and not zoom_here:
                         raise ValueError('확대 설정 없이 확대 효과를 적용할 수 없습니다.')
                     if key == 'monochrome_cuts' and value not in monochrome_targets:
                         raise ValueError('흑백 연출을 선택하려면 검토한 편집 예시와 새 컷의 대사 또는 화면 근거가 필요합니다.')
@@ -6615,7 +6617,7 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                 if placements!=set(decision['monochrome_cuts']):
                     raise ValueError('검토한 흑백 편집 예시와 연결되지 않은 컷이 있습니다.')
                 plan['monochrome_cuts']=decision['monochrome_cuts']
-            if zoom_available:
+            if zoom_here:
                 for value in decision.get('zoom_cuts',[]):
                     previous = cuts[index(value)].get('visual_effect') or {}
                     cuts[value]['visual_effect']={**{k:v for k,v in previous.items() if k!='type'},
