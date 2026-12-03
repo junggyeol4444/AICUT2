@@ -553,7 +553,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif path.startswith('/api/learning/reference-video/') and path.endswith('/cancel'):
                 self.json(self.runtime.reference_style.cancel(path.split('/')[4]))
             elif path.startswith('/api/learning/reference-video/') and path.endswith('/approve'):
-                self.json(self.runtime.reference_style.approve(path.split('/')[4], payload.get('target'), payload.get('parts')))
+                self.json(self.runtime.reference_style.approve(path.split('/')[4], payload.get('target'), payload.get('parts'),
+                                                               payload.get('fonts')))
             elif path.startswith('/api/learning/reference-video/') and path.endswith('/delete'):
                 self.json(self.runtime.reference_style.remove(path.split('/')[4]))
             elif path.startswith('/api/learning/styles/') and '/reference-videos/' in path and path.endswith('/remove'):

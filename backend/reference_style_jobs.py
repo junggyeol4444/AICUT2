@@ -31,6 +31,24 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def confirmed_fonts(result, fonts, parts):
+    """The caption fonts the user confirmed, each one of the measured candidates of its group."""
+    if fonts in (None, {}):
+        return {}
+    if not isinstance(fonts, dict) or 'captions' not in parts:
+        raise ValueError('자막 글꼴은 자막 항목을 넣을 때만 고를 수 있습니다.')
+    chosen = {}
+    for group, name in fonts.items():
+        if name in (None, ''):
+            continue
+        offered = (((result.get('captions') or {}).get(group) or {}).get('font_candidates') or {}).get('candidates') or []
+        match = next((item for item in offered if item.get('font_name') == name), None)
+        if group not in ('speech_captions', 'other_captions') or match is None:
+            raise ValueError('측정에서 나온 글꼴 후보 중에서 고르세요.')
+        chosen[group] = {'font_name': name, 'similarity': match.get('similarity')}
+    return chosen
+
+
 def learned_parts(result, parts):
     """The summaries an editing style keeps from one measured video (no per-event lists)."""
     kept = {}
@@ -230,8 +248,11 @@ class ReferenceStyleManager:
         self.processes.cancel(job_id)
         return {'cancelled': True, 'job_id': job_id}
 
-    def approve(self, job_id, target, parts):
-        """Save the chosen parts of a reviewed measurement into an editing style (new or existing)."""
+    def approve(self, job_id, target, parts, fonts=None):
+        """Save the chosen parts of a reviewed measurement into an editing style (new or existing).
+
+        ``fonts`` maps a caption group ('speech_captions', 'other_captions') to the font candidate the user
+        confirmed for it; only names the measurement offered are accepted."""
         from .editing_styles import list_styles, save_style
         if not isinstance(parts, list) or not parts or any(part not in PARTS for part in parts):
             raise ValueError('편집법에 넣을 항목(컷 편집·자막·말 사이 공백·효과음)을 하나 이상 고르세요.')
@@ -247,6 +268,9 @@ class ReferenceStyleManager:
         entry = {'job_id': job_id, 'source': result.get('source'), 'measured_at': result.get('measured_at'),
                  'version': result.get('version'), 'video': result.get('video'), 'parts': kept,
                  'limitations': result.get('limitations', [])}
+        confirmed = confirmed_fonts(result, fonts, parts)
+        if confirmed:
+            entry['confirmed_fonts'] = confirmed
         if target.get('style_id'):
             style = next((item for item in list_styles(self.database) if item.get('style_id') == target['style_id']), None)
             if style is None:

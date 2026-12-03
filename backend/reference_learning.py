@@ -83,6 +83,10 @@ def _group_profile(items, key):
         'box_color': _mode(_get(group, 'look', 'box_color') for group in groups),
         'outline_ratio': _median(outlines, 6),
         'entrance': learned_entrance([group.get('entrance') for group in groups]),
+        # The font the user confirmed among the measured candidates (the latest video's choice).
+        'font_name': next((((entry.get('confirmed_fonts') or {}).get(key) or {}).get('font_name')
+                           for entry in reversed(items) if ((entry.get('confirmed_fonts') or {}).get(key) or {}).get('font_name')),
+                          None),
     }
 
 
@@ -216,7 +220,10 @@ def caption_style(group, *, sides=False):
     side = 'left' if isinstance(centre_x, (int, float)) and centre_x < 0.38 else \
         'right' if isinstance(centre_x, (int, float)) and centre_x > 0.62 else 'centre'
     alignment += {'left': -1, 'right': 1, 'centre': 0}[side]
-    style = {'font_name': DEFAULT_FONT, 'font_size': font_size, 'primary_color': _ass_color(group['fill_color']),
+    font = group.get('font_name')
+    if not isinstance(font, str) or not font.strip() or any(letter in font for letter in ',\n\r{}'):
+        font = DEFAULT_FONT
+    style = {'font_name': font, 'font_size': font_size, 'primary_color': _ass_color(group['fill_color']),
              'alignment': alignment, 'margin_v': max(0, margin), 'margin_l': 60, 'margin_r': 60, 'bold': True,
              'reference_width': REFERENCE_WIDTH, 'reference_height': REFERENCE_HEIGHT}
     if group.get('kind') == 'box' and group.get('box_color'):
@@ -447,7 +454,9 @@ def describe(style):
     if subtitle:
         state = '직접 정한 자막 설정이 있어 쓰지 않음' if style.get('subtitle_style') else '다음 편집의 자막 모양으로 씀'
         look = ('상자' if subtitle.get('box') else f'테두리 {subtitle["outline"]}px' if subtitle.get('outline') else '테두리 없음')
-        lines.append(f'자막 모양({state}): 크기 {subtitle["font_size"]}(1080p 기준), {look}, 글꼴은 잴 수 없어 {DEFAULT_FONT}.')
+        font = ((profile or {}).get('speech_captions') or {}).get('font_name')
+        font_text = f'글꼴은 측정 후보에서 확인한 {font}' if font else f'글꼴은 잴 수 없어 {DEFAULT_FONT}'
+        lines.append(f'자막 모양({state}): 크기 {subtitle["font_size"]}(1080p 기준), {look}, {font_text}.')
     entrance = ((profile or {}).get('speech_captions') or {}).get('entrance')
     if entrance:
         label = ENTRANCE_LABELS.get(entrance['kind'], entrance['kind'])

@@ -74,22 +74,31 @@ def glyph_mask(gray):
     return mask[rows.min():rows.max() + 1, columns.min():columns.max() + 1]
 
 
+def covers(font, text):
+    """True when the font draws every visible letter of ``text`` with its own glyph (not the missing-glyph box)."""
+    missing = bytes(font.getmask('\U0010fffe'))
+    return all(bytes(font.getmask(letter)) != missing for letter in set(text) if not letter.isspace())
+
+
 def _rendered_mask(font_path, text, height, index=0):
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont
     size = max(8, int(height * 1.4))
     font = ImageFont.truetype(str(font_path), size=size, index=index)
+    if not covers(font, text):
+        # Missing letters come out as the font's empty box; comparing those boxes ranks nothing.
+        return None, None, None, None
     left, top, right, bottom = font.getbbox(text)
     if right <= left or bottom <= top:
-        return None, None
+        return None, None, None, None
     canvas = Image.new('L', (right - left + 8, bottom - top + 8), 0)
     ImageDraw.Draw(canvas).text((4 - left, 4 - top), text, fill=255, font=font)
     array = np.asarray(canvas) > 127
     rows, columns = np.where(array)
     if not len(rows):
-        return None, None
+        return None, None, None, None
     family, style = font.getname()
-    return array[rows.min():rows.max() + 1, columns.min():columns.max() + 1], f'{family} {style}'.strip()
+    return array[rows.min():rows.max() + 1, columns.min():columns.max() + 1], f'{family} {style}'.strip(), family, style
 
 
 def _resize(mask, shape):
@@ -128,14 +137,14 @@ def rank_fonts(crop_bytes, text, fonts, *, limit=10):
     candidates, skipped = [], 0
     for path in fonts:
         try:
-            rendered, name = _rendered_mask(path, text, observed.shape[0])
+            rendered, name, family, style = _rendered_mask(path, text, observed.shape[0])
         except (OSError, ValueError):
             skipped += 1
             continue
         if rendered is None:
             skipped += 1
             continue
-        candidates.append({'font_name': name, 'path': str(path),
+        candidates.append({'font_name': name, 'family': family, 'style': style, 'path': str(path),
                            'shape_similarity': round(shape_similarity(observed, rendered), 4)})
     if not candidates:
         raise FontIdentificationError('이 글자를 그릴 수 있는 설치된 글꼴을 찾지 못했습니다.')

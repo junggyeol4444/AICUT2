@@ -18,9 +18,11 @@ import time
 from pathlib import Path
 
 if __package__:
+    from . import font_identification as fonts_rank
     from . import reference_style as rs
     from .style_worker import load_audio_model
 else:
+    import font_identification as fonts_rank
     import reference_style as rs
     from style_worker import load_audio_model
 
@@ -310,6 +312,60 @@ def entrance_pass(request, tracks, size):
     return tracks
 
 
+MAX_FONT_SAMPLES = 4         # one-line captions per group compared with every installed font
+MIN_FONT_LETTERS = 4         # shorter reads ('헉!') gave no useful ranking on a measured clip
+FONT_CANDIDATES = 5
+
+
+def _line_png(ffmpeg, video, at_sec, box, size):
+    """One caption line's region (read-size pixels, a little margin) as PNG bytes."""
+    width, height = size
+    x0, y0, x1, y1 = (int(round(value)) for value in box)
+    pad = max(2, int(0.15 * (y1 - y0)))
+    x0, y0, x1, y1 = max(0, x0 - pad), max(0, y0 - pad), min(width, x1 + pad), min(height, y1 + pad)
+    result = subprocess.run([ffmpeg, '-hide_banner', '-nostdin', '-v', 'error', '-ss', f'{max(0.0, at_sec):.3f}', '-i', str(video),
+                             '-frames:v', '1', '-vf', f'scale={width}:{height},crop={x1 - x0}:{y1 - y0}:{x0}:{y0}',
+                             '-f', 'image2pipe', '-c:v', 'png', 'pipe:1'],
+                            capture_output=True, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    return result.stdout if result.returncode == 0 else b''
+
+
+def font_pass(request, groups, size, fonts=None):
+    """Installed fonts ranked by glyph shape against a few one-line captions of each group.
+
+    Each caption's line is drawn with every installed font and compared with the read picture
+    (backend/font_identification.py); a font's score is its mean over the captions it could draw.
+    This proposes candidates for the user to confirm; it never names the original font."""
+    fonts = fonts_rank.font_files(fonts_rank.default_font_directories()) if fonts is None else fonts
+    if not fonts:
+        return {}
+    found = {}
+    for key, tracks in groups.items():
+        picked = sorted([track for track in tracks if len(track.get('lines') or []) == 1 and track.get('best_sec') is not None
+                         and len(''.join(str(track['lines'][0].get('text') or '').split())) >= MIN_FONT_LETTERS],
+                        key=lambda track: -float(track.get('score') or 0))[:MAX_FONT_SAMPLES]
+        scores, measured = {}, 0
+        for track in picked:
+            picture = _line_png(request['ffmpeg'], request['video'], float(track['best_sec']), track['lines'][0]['box'], size)
+            if not picture:
+                continue
+            try:
+                ranked = fonts_rank.rank_fonts(picture, track['lines'][0]['text'], fonts, limit=len(fonts))
+            except fonts_rank.FontIdentificationError:
+                continue
+            measured += 1
+            for item in ranked['candidates']:
+                scores.setdefault(item['font_name'], (item.get('family'), item.get('style'), []))[2].append(item['shape_similarity'])
+        if measured:
+            ranking = sorted(((sum(values) / len(values), name, family, style) for name, (family, style, values) in scores.items()
+                              if len(values) == measured), key=lambda item: (-item[0], item[1]))[:FONT_CANDIDATES]
+            found[key] = {'measured': measured, 'candidates': [
+                {'font_name': name, 'family': family, 'style': style, 'similarity': round(score, 3)}
+                for score, name, family, style in ranking]}
+        progress(f'자막 글꼴 후보 비교 ({key}) {measured}개')
+    return found
+
+
 def caption_regions(tracks, width, height, limit=60):
     """Distinct screen regions captions used, to time their changes in the cut pass."""
     regions, owners = [], []
@@ -467,6 +523,22 @@ def analyze(request):
             limitations.append('소리 모델 없이 측정해 효과음 종류는 고르지 않았습니다(위치만 셌습니다).')
         timings['sound_sec'] = round(time.time() - mark, 1)
     captions = rs.caption_summary(tracks, duration, width, height, transcript)
+    if tracks and (request.get('fonts') or {}).get('enabled', True):
+        mark = time.time()
+        # The same split as caption_summary: long-lasting text is fixed, the rest is said or other.
+        shown = [track for track in tracks if track['end_sec'] - track['start_sec'] < rs.FIXED_TEXT_SEC
+                 and not (duration and track['end_sec'] - track['start_sec'] >= 0.4 * duration)]
+        said = [track for track in shown if (track.get('speech_share') or 0) >= 0.5]
+        other = [track for track in shown if (track.get('speech_share') or 0) < 0.5]
+        try:
+            ranked = font_pass(request, {'speech_captions': said, 'other_captions': other}, (width, height))
+        except (OSError, ImportError) as error:
+            ranked = {}
+            limitations.append(f'자막 글꼴 후보를 비교하지 못했습니다: {error}')
+        for key, value in ranked.items():
+            if captions.get(key):
+                captions[key]['font_candidates'] = value
+        timings['fonts_sec'] = round(time.time() - mark, 1)
     dropped = (request.get('_notes') or {}).get('low_score_reads')
     if dropped:
         limitations.append(f'읽기 확신이 {MIN_TRACK_SCORE} 미만인 글자 {dropped}곳(화면 무늬를 글자로 읽은 것 등)은 자막으로 세지 않았습니다.')
@@ -478,7 +550,7 @@ def analyze(request):
         '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
         '내려오기·페이드·타자(한 글자씩)·없음으로 나눴습니다. 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
         % (sample_rate or 0, MAX_ENTRANCES),
-        '글자 크기는 채움 글자의 높이이고 글꼴은 알 수 없습니다.',
+        '글자 크기는 채움 글자의 높이입니다. 글꼴은 알 수 없어, 한 줄짜리 자막 몇 개를 설치된 글꼴로 그려 모양이 비슷한 후보만 냅니다(쓸지는 사용자가 고름).',
         '효과음은 주변보다 8dB 이상 갑자기 커진 소리입니다. 말소리만큼 작은 효과음은 놓치고, 영상 속 실제 소리(문 닫힘 등)도 효과음으로 셀 수 있습니다. '
         '종류는 소리 모델이 가장 비슷하다고 본 설명이며 공개 게임 효과음으로 재 보니 자주 틀렸습니다.',
     ]

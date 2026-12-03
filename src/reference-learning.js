@@ -103,13 +103,25 @@ export function referenceJobsHtml(jobs, styles, categories, escape = plain) {
     const limits = (result.limitations || []).length ? `<details><summary>측정의 한계</summary><ul>${result.limitations.map(item => `<li>${escape(item)}</li>`).join('')}</ul></details>` : '';
     return `<div class="reference-job" data-reference-job="${escape(job.job_id)}">${head}
       <p>영상 ${number(result.video?.duration_sec, 0)}초, ${escape(result.video?.width)}×${escape(result.video?.height)} · 측정 ${number(result.timings?.total_sec, 0)}초 걸림</p>
-      ${parts}${limits}
+      ${parts}${fontChoiceHtml(result.captions, escape)}${limits}
       <label>넣을 편집법<select data-reference-style><option value="">새 편집법 만들기</option>${styles.map(style => `<option value="${escape(style.style_id)}">${escape(style.category)} / ${escape(style.name)}에 추가</option>`).join('')}</select></label>
       <label>새 편집법 이름<input data-reference-name placeholder="예: ○○님 편집"></label>
       <label>카테고리<input data-reference-category list="reference-categories" placeholder="예: 게임 / 브이로그"></label>
       <datalist id="reference-categories">${names.map(name => `<option value="${escape(name)}">`).join('')}</datalist>
       <button type="button" class="accent-button" data-reference-approve="${escape(job.job_id)}">고른 항목을 편집법에 넣기</button>${buttons}</div>`;
   }).join('')}</section>`;
+}
+
+// Fonts the measurement found closest in shape, per caption group: the user may confirm one to use.
+export function fontChoiceHtml(captions, escape = plain) {
+  const groups = [['speech_captions', '말 자막'], ['other_captions', '화면 자막(리액션·설명)']]
+    .filter(([key]) => captions?.[key]?.font_candidates?.candidates?.length);
+  if (!groups.length) return '';
+  return `<div class="reference-fonts"><p>자막 글꼴 후보 — 설치된 글꼴로 같은 글자를 그려 모양을 비교한 순위입니다. 원본 글꼴을 확정하지 않으니, 맞는 것을 직접 확인하고 고르세요(고르지 않으면 맑은 고딕).</p>${groups.map(([key, label]) => {
+    const found = captions[key].font_candidates;
+    return `<label>${label} 글꼴 (자막 ${Number(found.measured) || 0}개 비교)<select data-reference-font="${key}"><option value="">고르지 않음</option>${found.candidates.map(item =>
+      `<option value="${escape(item.font_name)}">${escape(item.font_name)} · 모양 비슷함 ${number(item.similarity, 2)}</option>`).join('')}</select></label>`;
+  }).join('')}</div>`;
 }
 
 export function referenceOptions(root) {
@@ -127,12 +139,15 @@ export function referenceOptions(root) {
 export function approvalPayload(box) {
   const parts = [...box.querySelectorAll('[data-reference-part]')].filter(input => input.checked).map(input => input.dataset.referencePart);
   if (!parts.length) throw Error('편집법에 넣을 항목을 하나 이상 고르세요.');
+  const fonts = Object.fromEntries([...box.querySelectorAll('[data-reference-font]')]
+    .filter(select => select.value && parts.includes('captions')).map(select => [select.dataset.referenceFont, select.value]));
+  const extra = Object.keys(fonts).length ? {fonts} : {};
   const styleId = box.querySelector('[data-reference-style]')?.value;
-  if (styleId) return {target: {style_id: styleId}, parts};
+  if (styleId) return {target: {style_id: styleId}, parts, ...extra};
   const name = box.querySelector('[data-reference-name]')?.value.trim();
   const category = box.querySelector('[data-reference-category]')?.value.trim();
   if (!name || !category) throw Error('새 편집법의 이름과 카테고리를 입력하세요.');
-  return {target: {name, category}, parts};
+  return {target: {name, category}, parts, ...extra};
 }
 
 export function bindReferenceLearning(root, api, {state, workspace, pickFile, refresh, notify}) {

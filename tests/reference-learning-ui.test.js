@@ -200,3 +200,22 @@ test('punch-in record shows the learned rate, the zoom and the zoomed pieces', a
     /확대할 점프 컷 사이 장면이 없었습니다\.<br>확대가 적습니다/);
   assert.equal(punchInHtml(undefined), '');
 });
+
+test('font candidates are offered per caption group and a confirmed one goes with the approval', async () => {
+  const { fontChoiceHtml } = await import('../src/reference-learning.js');
+  const captions = {speech_captions: {font_candidates: {measured: 3, candidates: [
+    {font_name: 'Noto Sans CJK JP Bold', similarity: 0.62}, {font_name: '맑은 고딕 Bold', similarity: 0.55}]}},
+    other_captions: {font_candidates: {measured: 0, candidates: []}}};
+  const html = fontChoiceHtml(captions);
+  assert.match(html, /말 자막 글꼴 \(자막 3개 비교\)<select data-reference-font="speech_captions"><option value="">고르지 않음<\/option><option value="Noto Sans CJK JP Bold">Noto Sans CJK JP Bold · 모양 비슷함 0\.62<\/option>/);
+  assert.doesNotMatch(html, /other_captions/);
+  assert.equal(fontChoiceHtml({}), '');
+  const parts = [{checked: true, dataset: {referencePart: 'captions'}}];
+  const fonts = [{value: 'Noto Sans CJK JP Bold', dataset: {referenceFont: 'speech_captions'}}, {value: '', dataset: {referenceFont: 'other_captions'}}];
+  assert.deepEqual(approvalPayload(field({'[data-reference-part]': parts, '[data-reference-font]': fonts, 'data-reference-style': {value: 's1'}})),
+    {target: {style_id: 's1'}, parts: ['captions'], fonts: {speech_captions: 'Noto Sans CJK JP Bold'}});
+  // Without the captions part a chosen font is not sent.
+  const cuts = [{checked: true, dataset: {referencePart: 'cuts'}}];
+  assert.deepEqual(approvalPayload(field({'[data-reference-part]': cuts, '[data-reference-font]': fonts, 'data-reference-style': {value: 's1'}})),
+    {target: {style_id: 's1'}, parts: ['cuts']});
+});
