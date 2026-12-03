@@ -5979,8 +5979,50 @@ def _stem(word):
 _HANGUL = re.compile(r'[\uac00-\ud7a3\u3131-\u318e]')
 _OTHER_SCRIPTS = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]')   # kana and Chinese characters
 
+# Korean marks a person with a title or kinship word after the name, attached ('민수님', '지은언니') or as
+# the next word ('민수 씨', '민수의 형'). Longest titles first, so a title alone ('선생님', '형님', '손님')
+# is not read as a name.
+_PERSON_TITLES = tuple(sorted((
+    '님', '씨', '쌤', '형', '누나', '언니', '오빠', '선배', '후배', '선생', '선생님', '선수', '감독', '작가', '교수',
+    '기자', '대표', '사장', '회장', '팀장', '부장', '과장', '실장', '원장', '이모', '삼촌', '선배님', '감독님',
+    '작가님', '교수님', '대표님', '사장님', '회장님', '팀장님', '부장님', '과장님', '실장님', '원장님'), key=len, reverse=True))
 
-def _screen_caption_problem(item, evidence_cuts, setting, chosen):
+
+def _named_people(text):
+    """The people a caption names with a title or kinship word: [(name, how it was written)].
+
+    The name is the part (two syllables or more) before the title, or the word right before a separate
+    title (not a filler word such as '우리'). Names written without such a word are not recognised."""
+    raw = re.findall(r'[가-힣]+', text)
+    tokens = [_stem(token) for token in raw]
+    found = []
+    for index, token in enumerate(tokens):
+        title = next((title for title in _PERSON_TITLES if token.endswith(title)), None)
+        if title is not None:
+            if len(token) - len(title) >= 2:
+                found.append((token[:-len(title)], raw[index]))
+            continue
+        following = raw[index + 1] if index + 1 < len(raw) else ''
+        # A one-syllable title keeps its particle after _stem ('형의'), so particles are taken off here.
+        separate = following in _PERSON_TITLES or any(following == title + ending for title in _PERSON_TITLES
+                                                       for ending in _PARTICLES)
+        if separate and len(token) >= 2 and token not in _FILLER:
+            found.append((token, f'{raw[index]} {following}'))
+    return found
+
+
+def _episode_material(evidence_cuts):
+    """Everything the episode itself says or shows (all cuts), without spaces, for name checks."""
+    parts = []
+    for cut in evidence_cuts:
+        parts.extend(str(line) for line in cut.get('dialogue') or [])
+        for anchor in cut.get('sound_anchors') or []:
+            parts.append(str(anchor.get('text') or ''))
+            parts.append(str(anchor.get('visible') or ''))
+    return ''.join(''.join(parts).split())
+
+
+def _screen_caption_problem(item, evidence_cuts, setting, chosen, material=None):
     """Why one planned screen caption cannot be used, or None."""
     if not isinstance(item, dict) or type(item.get('cut_index')) is not int or type(item.get('anchor_index')) is not int:
         return '컷·기준 번호가 없음'
@@ -5999,6 +6041,12 @@ def _screen_caption_problem(item, evidence_cuts, setting, chosen):
         return '한국어 글자가 아님'
     if not _HANGUL.search(str(item['reason'])) or _OTHER_SCRIPTS.search(str(item['reason'])):
         return '이유가 한국어가 아님'
+    # A person the caption names must be someone this episode names: an invented name passed the
+    # one-shared-word check below as long as another word matched.
+    material = _episode_material(evidence_cuts) if material is None else material
+    for name, written in _named_people(text):
+        if name not in material:
+            return f'이 영상의 대사·화면 설명에 없는 사람 이름·호칭(“{written}”)'
     moment = float(anchors[item['anchor_index']]['source_start_sec'])
     gap = float(setting.get('min_gap_sec') or 0)
     if any(abs(value['source_start_sec'] - moment) < gap for value in chosen):
@@ -6034,7 +6082,9 @@ def screen_caption_choices(items, evidence_cuts, setting):
 
     Text is checked against the cut's own evidence (its dialogue and the descriptions of its sampled
     frames): every number and Latin word must appear there as a word, and an explanation must share at
-    least one word with it. A reaction (an exclamation) has no numbers. Text and reason are Korean (a
+    least one word with it. A reaction (an exclamation) has no numbers. A person named with a title or
+    kinship word ('민수님', '지은 언니') must be named somewhere in the episode's own dialogue or picture
+    descriptions. Text and reason are Korean (a
     small model was seen writing its reason in Chinese). Two captions are at least
     ``setting['min_gap_sec']`` apart. A caption that fails is left out and listed, instead of failing
     the whole effect plan: it is an optional addition the planner writes freely, so a refused one must
@@ -6042,8 +6092,9 @@ def screen_caption_choices(items, evidence_cuts, setting):
     if not isinstance(items, list):
         raise ValueError('화면 자막 판단이 올바르지 않습니다.')
     chosen, refused = [], []
+    material = _episode_material(evidence_cuts)
     for item in items:
-        why = _screen_caption_problem(item, evidence_cuts, setting, chosen)
+        why = _screen_caption_problem(item, evidence_cuts, setting, chosen, material)
         text = ' '.join(str(item.get('text') or '').split()) if isinstance(item, dict) else ''
         if why:
             refused.append({'text': text, 'why': why})

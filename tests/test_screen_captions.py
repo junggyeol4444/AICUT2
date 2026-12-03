@@ -132,6 +132,36 @@ class ChoiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             screen_caption_choices('헉', self.evidence(), self.setting)
 
+    def test_people_named_with_a_title_must_be_named_in_the_episode(self):
+        rows = [{'start_sec': 1.0, 'end_sec': 2.5, 'text': '민수야 다람쥐가 나타났어'},
+                {'start_sec': 11.0, 'end_sec': 12.0, 'text': '레벨 3 클리어했어요 선생님'}]
+        evidence = style_cut_evidence(self.cuts, [4.0, 4.0], rows, {})
+        setting = {'max_characters': 12}
+
+        def why(cut, text, reason):
+            return screen_caption_choices([{'cut_index': cut, 'anchor_index': 0, 'kind': 'explanation', 'text': text,
+                                            'reason': reason}], evidence, setting)[1]
+        # An invented name used to pass because '다람쥐' was said in the same cut.
+        self.assertEqual(why(0, '지훈님 다람쥐 발견', '다람쥐가 나타남'),
+                         [{'text': '지훈님 다람쥐 발견', 'why': '이 영상의 대사·화면 설명에 없는 사람 이름·호칭(“지훈님”)'}])
+        self.assertEqual(why(0, '지훈 형의 다람쥐', '다람쥐가 나타남')[0]['why'],
+                         '이 영상의 대사·화면 설명에 없는 사람 이름·호칭(“지훈 형의”)')
+        # A name said anywhere in the episode is fine, also in another cut; titles alone are not names.
+        self.assertEqual(why(0, '민수씨 다람쥐 발견', '다람쥐가 나타남'), [])
+        self.assertEqual(why(1, '민수형 레벨 3 클리어', "'레벨 3 클리어했어요'를 정리"), [])
+        self.assertEqual(why(1, '선생님 레벨 3 클리어', "'레벨 3 클리어했어요'를 정리"), [])
+        self.assertEqual(why(0, '우리 형 다람쥐 발견', '다람쥐가 나타남'), [])
+        # Reactions are checked too, and a name in a picture description counts.
+        self.assertEqual(screen_caption_choices([{'cut_index': 0, 'anchor_index': 0, 'kind': 'reaction',
+                                                  'text': '지훈언니 최고', 'reason': '다람쥐가 나타나 감탄'}],
+                                                evidence, setting)[1][0]['why'],
+                         '이 영상의 대사·화면 설명에 없는 사람 이름·호칭(“지훈언니”)')
+        seen = style_cut_evidence(self.cuts, [4.0, 4.0], rows, {'visual_evidence': [
+            {'source_time_sec': 1.5, 'visible': '지훈 이름표를 단 사람이 다람쥐를 봄'}]})
+        self.assertEqual(screen_caption_choices([{'cut_index': 0, 'anchor_index': 0, 'kind': 'explanation',
+                                                  'text': '지훈님 다람쥐 발견', 'reason': '다람쥐가 나타남'}],
+                                                seen, setting)[1], [])
+
     def test_effect_planner_offers_and_stores_screen_captions(self):
         style = rl.apply(style_with_screen(per_minute=6.0))
         manifest = {'episodes': [{'metadata': {}, 'timeline': [dict(cut) for cut in self.cuts]}]}
