@@ -25,6 +25,7 @@ try:
     from .learning_provenance import reviewed_fade_measurement
     from .sound_grounding import find_sound_support
     from .mixed_sound_grounding import record_mixed_sound_context
+    from .speech_audio import decode_speech_audio
     from . import content_types, pause_tightening
 except ImportError:
     # Frozen desktop sidecar launches this worker as a standalone extracted file.
@@ -37,6 +38,7 @@ except ImportError:
     from learning_provenance import reviewed_fade_measurement
     from sound_grounding import find_sound_support
     from mixed_sound_grounding import record_mixed_sound_context
+    from speech_audio import decode_speech_audio
     import content_types
     import pause_tightening
 
@@ -162,8 +164,8 @@ def transcribe(args):
     os.environ['PATH'] = os.pathsep.join(map(str, dlls)) + os.pathsep + os.environ.get('PATH', '')
     os.environ['HF_HUB_OFFLINE'] = '1'
     from faster_whisper import WhisperModel
-    from faster_whisper.audio import decode_audio
-    audio = decode_audio(args.audio)
+    # PyAV 19 removed an argument faster-whisper 1.2.1 still passes; the same decoding then runs without it.
+    audio, decoder = decode_speech_audio(args.audio)
     duration = len(audio) / 16000
     model = WhisperModel(args.model, device=args.device,
                          compute_type='float16' if args.device == 'cuda' else 'int8',
@@ -186,8 +188,8 @@ def transcribe(args):
         print(f'STT {end:.1f}/{duration:.1f}', flush=True)
     output = Path(args.output_dir) / (Path(args.audio).stem + '.json')
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps({'segments': result, 'language': info.language, 'vad_filter': 'silero'},
-                                 ensure_ascii=False), encoding='utf-8')
+    output.write_text(json.dumps({'segments': result, 'language': info.language, 'vad_filter': 'silero',
+                                  'audio_decoder': decoder}, ensure_ascii=False), encoding='utf-8')
 
 
 class ModelInputTooLarge(RuntimeError):

@@ -89,9 +89,15 @@ def speech(model, audio, reference, device):
     handles = [os.add_dll_directory(str(p)) for p in dlls] if os.name == 'nt' else []
     os.environ['PATH'] = os.pathsep.join(map(str, dlls)) + os.pathsep + os.environ.get('PATH', '')
     from faster_whisper import WhisperModel
+    try:
+        from .speech_audio import decode_speech_audio
+    except ImportError:
+        from speech_audio import decode_speech_audio
     start = time.monotonic()
     worker = WhisperModel(model, device=device, compute_type='float16' if device == 'cuda' else 'int8', local_files_only=True)
-    segments, _ = worker.transcribe(audio, language='ko')
+    # Decoded here so that PyAV 19 (which faster-whisper 1.2.1's own decoder breaks on) also works.
+    samples, _ = decode_speech_audio(audio)
+    segments, _ = worker.transcribe(samples, language='ko')
     actual = ''.join(s.text for s in segments)
     return {'cer': character_error_rate(reference, actual), 'seconds': round(time.monotonic()-start, 3), 'transcript': actual}
 

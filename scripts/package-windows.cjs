@@ -25,6 +25,7 @@ async function main() {
     '--add-data', `${path.resolve('backend/reference_style.py')}:backend`,
     '--add-data', `${path.resolve('backend/reference_style_worker.py')}:backend`,
     '--add-data', `${path.resolve('backend/font_identification.py')}:backend`,
+    '--add-data', `${path.resolve('backend/speech_audio.py')}:backend`,
     '--add-data', `${path.resolve('backend/speech_correspondence.py')}:backend`,
     '--add-data', `${path.resolve('backend/learning_provenance.py')}:backend`,
     '--add-data', `${path.resolve('backend/paired_fades.py')}:backend`, '--add-data', `${path.resolve('backend/paired_cross_transitions.py')}:backend`, '--add-data', `${path.resolve('backend/paired_framing.py')}:backend`,
