@@ -545,7 +545,9 @@ def analyze(request):
     if not transcript:
         limitations.append('음성 인식 결과가 없어 말 자막과 다른 자막을 나누지 못했습니다.')
     limitations += [
-        '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다.',
+        '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다. '
+        '카메라가 고정된 화면에서는 인물·아바타처럼 일부만 한 프레임에 크게 바뀐 곳도 점프 컷으로 찾지만(자막 자리는 빼고 봄), '
+        '컷 앞뒤 화면이 거의 같은 점프 컷(가만히 있던 사람)은 찾지 못해 컷 수가 실제보다 적게 나올 수 있습니다.',
         '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과는 1초 넘게 나온 자막 '
         '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
         '내려오기·페이드·타자(한 글자씩)·없음으로 나눴습니다. 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
@@ -560,7 +562,7 @@ def analyze(request):
                   'frame_rate': request.get('frame_rate'), 'read_width': width, 'read_height': height},
         'models': models,
         'cuts': {**rs.shot_summary(cuts, cut_result['gradual'], duration),
-                 'events': [{key: cut[key] for key in ('time_sec', 'kind', 'zoom', 'center', 'similarity') if key in cut}
+                 'events': [{key: cut[key] for key in ('time_sec', 'kind', 'zoom', 'center', 'similarity', 'basis') if key in cut}
                             for cut in cuts][:500],
                  'gradual': cut_result['gradual'][:100], 'flashes': cut_result['flashes'][:100]},
         'captions': {**captions,

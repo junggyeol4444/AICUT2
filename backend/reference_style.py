@@ -30,6 +30,21 @@ ZOOM_GAIN = 0.08               # ... and how much better than the plain comparis
 ZOOM_SCALES = (1.12, 1.2, 1.3, 1.42, 1.56, 1.75, 2.0)
 FLASH_GAP_SEC = 0.25           # two spikes this close that return to the same picture are a flash
 DUPLICATE_DIFFERENCE = 0.6     # below this two frames are repeats (low frame-rate footage in a faster file)
+# Jump cuts on a still camera (a person in front of a fixed background, an avatar over a still scene) change
+# only the part with the person, so the whole-frame change stays below the whole-frame test. The frame is
+# also split into a grid, and a cut is a one-frame spike inside cells, tested like the whole frame against
+# each cell's own motion around it, while the camera is still (part of the picture does not move) and the
+# whole changing area changed far more at that frame than just before and after (a moving object passing
+# through cells does not). Caption areas are left out: captions also appear in one frame. The values were
+# chosen on public test footage and a rendered avatar (C17, 2026-12-03), not learned from the user's videos.
+LOCAL_GRID = (4, 4)            # rows, columns of the 90x160 cut frame
+LOCAL_MIN_DIFFERENCE = 8.0     # mean absolute difference (0-255) inside a cell
+LOCAL_CELL_RATIO = 3.5         # ... and this many times that cell's motion level around it
+LOCAL_USABLE_SHARE = 0.5       # cells with less than this share outside caption areas are not used
+LOCAL_STILL_LEVEL = 1.0        # a cell whose motion level around the frame is below this is still
+LOCAL_STILL_SHARE = 0.3        # ... and at least this share of the cells must be still (a still camera)
+LOCAL_NOISE = 2.0              # cells changing this much in the frame or its neighbours form the changing area
+LOCAL_AREA_ISOLATION = 3.0     # the changing area's change at the cut over its change just before and after
 
 
 def _small(frame):
@@ -129,13 +144,41 @@ class CutDetector:
         self.regions = list(regions or [])
         self.region_differences = [[] for _ in self.regions]
         self._previous_regions = None
+        # Grid cells for jump cuts on a still camera (see LOCAL_GRID).
+        self.cell_differences = []
+        self.local_jumps = []
+        self._cells = None
+
+    def _grid(self, shape):
+        """(y0, y1, x0, x1, usable mask or None) per grid cell, and which cells are used."""
+        height, width = shape
+        covered = np.zeros(shape, dtype=bool)
+        for x0, y0, x1, y1 in self.regions:
+            covered[max(0, int(y0 * height) - 1):min(height, int(math.ceil(y1 * height)) + 1),
+                    max(0, int(x0 * width) - 1):min(width, int(math.ceil(x1 * width)) + 1)] = True
+        rows = np.linspace(0, height, LOCAL_GRID[0] + 1).astype(int)
+        columns = np.linspace(0, width, LOCAL_GRID[1] + 1).astype(int)
+        cells = []
+        for y0, y1 in zip(rows[:-1], rows[1:]):
+            for x0, x1 in zip(columns[:-1], columns[1:]):
+                usable = ~covered[y0:y1, x0:x1]
+                share = float(usable.mean())
+                cells.append((y0, y1, x0, x1, None if share == 1.0 else usable, share >= LOCAL_USABLE_SHARE))
+        return cells
 
     def push(self, frame):
         frame = np.asarray(frame, dtype=np.uint8)
         self.index += 1
         current = frame.astype(np.int16)
-        difference = float(np.abs(current - self.previous).mean()) if self.previous is not None else 0.0
+        delta = np.abs(current - self.previous) if self.previous is not None else None
+        difference = float(delta.mean()) if delta is not None else 0.0
         self.differences.append(difference)
+        if self._cells is None:
+            self._cells = self._grid(frame.shape)
+        self.cell_differences.append(np.array(
+            [0.0 if delta is None or not used else float((delta[y0:y1, x0:x1] if usable is None
+                                                         else delta[y0:y1, x0:x1][usable]).mean())
+             for y0, y1, x0, x1, usable, used in self._cells], dtype=np.float32))
         self.luma.append(float(frame.mean()))
         if self.regions:
             height, width = frame.shape
@@ -161,10 +204,54 @@ class CutDetector:
         return None
 
     def _decide(self, index):
+        if not self._decide_whole(index):
+            self._decide_local(index)
+
+    def _decide_local(self, index):
+        """A jump cut inside grid cells (a still camera): see LOCAL_GRID."""
+        cells = self.cell_differences
+        # A repeated frame changes nowhere; the whole-frame mean is too coarse here (a small moving
+        # avatar over a still picture keeps it under DUPLICATE_DIFFERENCE).
+        moving = lambda j: float(cells[j].max()) >= DUPLICATE_DIFFERENCE
+        if not moving(index):
+            return
+        earlier = [j for j in range(max(1, index - self.window), index) if moving(j)]
+        later = [j for j in range(index + 1, min(len(cells), index + self.window + 1)) if moving(j)]
+        if not earlier or not later:
+            return
+        current = cells[index]
+        local = np.median(np.array([cells[j] for j in earlier + later]), axis=0)
+        used = np.array([cell[5] for cell in self._cells])
+        if not used.any() or float((local[used] < LOCAL_STILL_LEVEL).mean()) < LOCAL_STILL_SHARE:
+            return
+        before_change, after_change = cells[earlier[-1]], cells[later[0]]
+        neighbours = np.maximum(before_change, after_change)
+        spikes = (used & (current >= LOCAL_MIN_DIFFERENCE) & (current >= LOCAL_CELL_RATIO * np.maximum(local, 1.0))
+                  & (current >= ISOLATION * np.maximum(neighbours, 1.0)))
+        if not spikes.any():
+            return
+        area = used & (np.maximum(current, neighbours) >= LOCAL_NOISE)
+        nearby = max(float(before_change[area].mean()), float(after_change[area].mean()))
+        if float(current[area].mean()) < LOCAL_AREA_ISOLATION * max(nearby, 0.5):
+            return
+        before, after = self._frame(index - 1), self._frame(index)
+        if before is None or after is None:
+            return
+        kind = classify_cut(before, after)
+        if kind['kind'] != 'jump':
+            return
+        self.local_jumps.append({'frame': index, 'time_sec': round(index / self.fps, 3),
+                                 'difference': round(float(current[spikes].max()), 2),
+                                 'local_difference': round(float(local[spikes].max()), 2), **kind,
+                                 'basis': 'local_change', 'cells': [int(cell) for cell in np.flatnonzero(spikes)],
+                                 '_before': before, '_after': after})
+
+    def _decide_whole(self, index):
+        """The whole-frame test; True when it found a cut or a flash here."""
         values = self.differences
         value = values[index]
         if value < MIN_CUT_DIFFERENCE:
-            return
+            return False
         # Repeated frames (12 fps animation in a 30 fps file, frozen game captures) are not motion:
         # compare with the picture changes around this one, skipping repeats.
         earlier = [v for v in values[max(1, index - self.window):index] if v >= DUPLICATE_DIFFERENCE]
@@ -175,22 +262,22 @@ class CutDetector:
                             if v >= DUPLICATE_DIFFERENCE and not (position <= gap and v >= 0.5 * value)]
         local = float(np.median(around)) if around else 0.0
         if value < LOCAL_RATIO * max(local, 1.0):
-            return
+            return False
         neighbours = max(earlier[-1] if earlier else 0.0, later[0] if later else 0.0)
         if value < ISOLATION * neighbours:
-            self._maybe_flash(index, value)
-            return
+            return self._maybe_flash(index, value)
         before, after = self._frame(index - 1), self._frame(index)
         if before is None or after is None:
-            return
+            return False
         self.cuts.append({'frame': index, 'time_sec': round(index / self.fps, 3), 'difference': round(value, 2),
                           'local_difference': round(local, 2), **classify_cut(before, after),
                           '_before': before, '_after': after})
+        return True
 
     def _maybe_flash(self, index, value):
         """The picture jumps away and back within ``FLASH_GAP_SEC`` (a white flash, a one-frame insert)."""
         if index <= self._flash_end:
-            return
+            return True
         gap = max(1, int(round(FLASH_GAP_SEC * self.fps)))
         for back in range(index + 1, min(len(self.differences), index + gap + 1)):
             if self.differences[back] < 0.5 * value:
@@ -202,13 +289,40 @@ class CutDetector:
                 self.flashes.append({'time_sec': round(index / self.fps, 3), 'duration_sec': round((back - index) / self.fps, 3),
                                      'kind': 'flash'})
                 self._flash_end = back
-            return
+                return True
+            return False
+        return False
+
+    def _returned(self, before, after, cells):
+        """Whether the given grid cells look the same again (the change went away)."""
+        delta = np.abs(before.astype(np.int16) - after.astype(np.int16))
+        return all(float(delta[y0:y1, x0:x1].mean()) < LOCAL_MIN_DIFFERENCE
+                   for position, (y0, y1, x0, x1, _, _) in enumerate(self._cells) if position in cells)
+
+    def _local_cuts(self, cuts, flashes):
+        """Grid-cell jump cuts that are not part of a whole-frame cut or flash, nor a change that went away
+        again within ``FLASH_GAP_SEC`` (a blink, a pop-up)."""
+        gap = FLASH_GAP_SEC * self.fps
+        taken = [cut['frame'] for cut in cuts] + [round(flash['time_sec'] * self.fps) for flash in flashes]
+        kept, skip = [], set()
+        jumps = self.local_jumps
+        for position, jump in enumerate(jumps):
+            if position in skip or any(abs(jump['frame'] - frame) <= gap for frame in taken):
+                continue
+            following = jumps[position + 1] if position + 1 < len(jumps) else None
+            if (following is not None and following['frame'] - jump['frame'] <= gap
+                    and self._returned(jump['_before'], following['_after'], set(jump['cells']) | set(following['cells']))):
+                skip.add(position + 1)
+                continue
+            kept.append(jump)
+        return kept
 
     def finish(self):
         for index in range(max(1, self.index - self.window + 1), self.index + 1):
             self._decide(index)
         cuts, flashes = merge_flashes(self.cuts, self.fps)
         flashes = sorted(flashes + self.flashes, key=lambda item: item['time_sec'])
+        cuts = sorted(cuts + self._local_cuts(cuts, flashes), key=lambda item: item['frame'])
         for cut in cuts + flashes:
             cut.pop('_before', None)
             cut.pop('_after', None)

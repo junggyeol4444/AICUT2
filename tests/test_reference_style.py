@@ -89,6 +89,63 @@ class CutTests(unittest.TestCase):
         self.assertTrue(0.9 <= result['gradual'][0]['time_sec'] <= 1.8)
 
 
+def small_subject(background, left, top, step):
+    """A still picture with a small textured subject (an avatar in a corner) and a little sensor noise."""
+    picture = background.astype(np.int16)
+    subject = scene(11)[10:34, 10:28].astype(np.int16) // 2 + 128      # 24x18, unlike the background
+    picture[top:top + 24, left:left + 18] = subject
+    noise = np.random.RandomState(step).randint(-1, 2, picture.shape)
+    return np.clip(picture + noise, 0, 255).astype(np.uint8)
+
+
+class StillCameraJumpTests(unittest.TestCase):
+    """Jump cuts where only a small part of a still picture changes (C17)."""
+
+    def run_frames(self, frames, fps=30, regions=None):
+        detector = rs.CutDetector(fps, regions=regions)
+        for frame in frames:
+            detector.push(frame)
+        return detector.finish()
+
+    def test_a_small_subject_that_jumps_on_a_still_picture(self):
+        back = scene(5)
+        # The subject drifts a pixel every six frames, then the cut moves it on by twelve pixels.
+        frames = [small_subject(back, 100 + i // 6, 50, i) for i in range(60)]
+        frames += [small_subject(back, 122 + i // 6, 50, 60 + i) for i in range(60)]
+        whole = np.abs(frames[60].astype(int) - frames[59].astype(int)).mean()
+        self.assertLess(whole, rs.MIN_CUT_DIFFERENCE)               # the whole-frame test cannot see it
+        result = self.run_frames(frames)
+        self.assertEqual([(cut['time_sec'], cut['kind'], cut['basis']) for cut in result['cuts']],
+                         [(2.0, 'jump', 'local_change')])
+        # The same footage at 12 fps in a 30 fps file (pictures repeated): still one cut.
+        pictures = [small_subject(back, 100 + i // 3, 50, i) for i in range(24)]
+        pictures += [small_subject(back, 122 + i // 3, 50, 24 + i) for i in range(24)]
+        repeated = [pictures[i * 12 // 30] for i in range(120)]
+        self.assertEqual([cut['basis'] for cut in self.run_frames(repeated)['cuts']], ['local_change'])
+
+    def test_continuous_motion_camera_moves_captions_and_pop_ups_are_not_cuts(self):
+        back = scene(6)
+        # A subject crossing the picture quickly: every frame changes about as much.
+        crossing = [small_subject(back, 4 + 3 * i, 40, i) for i in range(45)]
+        self.assertEqual(self.run_frames(crossing)['cuts'], [])
+        # A camera that moves (the whole picture pans): the cell test is off, the subject jump is not taken.
+        wide = scene(7, 90, 320)
+        panning = [small_subject(wide[:, i:i + 160].copy(), 112 + (i >= 60) * 22, 50, i) for i in range(120)]
+        self.assertFalse(any(cut.get('basis') == 'local_change' for cut in self.run_frames(panning)['cuts']))
+        # A caption (thin bright strokes) that appears in one frame inside a caption area.
+        captioned = [small_subject(back, 100 + i // 6, 20, i) for i in range(90)]
+        for frame in captioned[45:]:
+            frame[76:84, 40:120:4] = 250
+            frame[76:78, 40:120] = 250
+        self.assertEqual(self.run_frames(captioned, regions=[(0.24, 0.8, 0.76, 0.97)])['cuts'], [])
+        self.assertEqual([cut['basis'] for cut in self.run_frames(captioned)['cuts']], ['local_change'])
+        # A pop-up that shows for two frames and goes away again.
+        popped = [small_subject(back, 100 + i // 6, 50, i) for i in range(90)]
+        for frame in popped[45:47]:
+            frame[10:30, 20:50] = 255
+        self.assertEqual(self.run_frames(popped)['cuts'], [])
+
+
 class ReadingTests(unittest.TestCase):
     def test_boxes_decoding_lines_and_blocks(self):
         mask = np.zeros((20, 40), bool)
