@@ -282,6 +282,25 @@ def dialogue_activity_context(leads, start, end, pad=DIALOGUE_ACTIVITY_PAD_SEC):
     return sorted(chosen,key=lambda item:item['peak_sec'])
 
 
+def dialogue_activity_samples(leads, rows, ids, pad=DIALOGUE_ACTIVITY_PAD_SEC):
+    """Leads whose peak lies within ``pad`` seconds of one of these source utterances."""
+    spans=sorted((rows[i]['start_sec']-pad,rows[i]['end_sec']+pad) for i in ids if 0<=i<len(rows))
+    chosen=[]
+    for lead in leads or []:
+        peak=lead.get('peak_sec') if isinstance(lead,dict) else None
+        if type(peak) not in (int,float) or not math.isfinite(peak):continue
+        if any(start<=peak<=end for start,end in spans):chosen.append(activity_lead_view(lead))
+    return sorted(chosen,key=lambda item:item['peak_sec'])
+
+
+ACTIVITY_DIALOGUE_NOTE='''measured_activity_leads are source times where picture change (mean grey
+difference of consecutive frames, 4 per second) or loudness rose far above the surrounding minute, measured
+over the whole source, not dialogue. A lead says that something changed, never what happened or why. A
+loudness lead during speech is often the speaker's own voice. A lead with screen (to_black, from_black,
+through_black, black, or the same with white) passed into, out of or through an almost entirely black or
+white picture: often a loading screen, a fade or a blink, not content.'''
+
+
 def discover_chunk(model, instruction, chunk, examples, keep_alive, broadcast_context=None, visual_context=None,
                    audio_context=None, audio_checkpoint=None, activity_context=None):
     allowed = {row['id'] for row in chunk}
@@ -289,13 +308,9 @@ def discover_chunk(model, instruction, chunk, examples, keep_alive, broadcast_co
             'editing_examples': examples}
     if activity_context:
         data['measured_activity_leads']=activity_context
-        instruction+='''\nmeasured_activity_leads are source times where picture change (mean grey difference of
-consecutive frames, 4 per second) or loudness rose far above the surrounding minute, measured over the
-whole source, not dialogue. A lead says that something changed, never what happened or why. Use leads only
-to notice that a line may react to, or announce, a change near its time. A loudness lead during speech is
-often the speaker's own voice. A lead with screen (to_black, from_black, through_black, black, or the same
-with white) passed into, out of or through an almost entirely black or white picture: often a loading
-screen, a fade or a blink, not content. Leads cannot authorize transcript IDs, event boundaries or cuts.'''
+        instruction+='\n'+ACTIVITY_DIALOGUE_NOTE+'''
+Use leads only to notice that a line may react to, or announce, a change near its time.
+Leads cannot authorize transcript IDs, event boundaries or cuts.'''
     if visual_context:
         data['sampled_visual_context']=visual_context
         instruction+='''\nSampled visual context contains observations at explicit source times, not spoken dialogue.
@@ -1297,6 +1312,8 @@ def select_evidence(model, proposed, examples, *, longform=False, production_pat
             proposals[-1]['memory_non_speech_evidence']=proposal['memory_non_speech_evidence']
         if proposal.get('mixed_visual_hypotheses'):
             proposals[-1]['mixed_visual_hypotheses']=proposal['mixed_visual_hypotheses']
+        if proposal.get('measured_activity_leads'):
+            proposals[-1]['measured_activity_leads']=proposal['measured_activity_leads']
         proposals[-1].update(evidence_id=key, source_envelope=[
             min(s['first'] for s in evidence[key]), max(s['last'] for s in evidence[key])])
     memory_ids={key:f'e{i}' for i,p in enumerate(proposed)
@@ -1355,6 +1372,10 @@ Treat sampled frames as single instants and audio measurements as measurements, 
 emotion or causal relationships. An audio_context_scope of partial means that candidate was discovered
 using only part of the window's audio at a time; do not infer that unprovided sounds are absent.
 Memory summaries are hypotheses; keep all source uncertainty.'''
+    if any(p.get('measured_activity_leads') for p in proposals):
+        instruction += '\n' + ACTIVITY_DIALOGUE_NOTE + '''
+They lie near that proposal's cuts. Use them only to notice that a topic's lines may react to or
+announce a change; they cannot establish a connection, an outcome or a chapter by themselves.'''
     if any(p.get('source_dialogue_quotes') for p in proposals):
         instruction += '''\nsource_dialogue_quotes contains exact transcript excerpts from identified
 utterances. Compare the cited words to assess whether the topic develops across those scenes.
@@ -2753,6 +2774,9 @@ def refine_story(model, story, rows, *, checkpoint=None, progress=None):
                 # A neighboring or distant sound must not influence this batch,
                 # and changing it must not invalidate this batch's checkpoint.
                 part['dialogue_audio_context']=dialogue_audio_samples(story['dialogue_audio_context'],rows,ids)
+            if story.get('dialogue_activity_context'):
+                # Likewise a lead far from this batch must not change it or its checkpoint.
+                part['dialogue_activity_context']=dialogue_activity_samples(story['dialogue_activity_context'],rows,ids)
             # Source neighbors explain a clipped question/answer across a model
             # context boundary. They are reference-only, never new edit targets.
             neighbors = sorted({j for span in spans for j in (span['first']-1, span['last']+1)
@@ -2863,6 +2887,12 @@ into decisions or assume the source neighbors are adjacent in the final playback
             # observations into evidence for this dialogue.
             visual_context=dialogue_visual_samples(story.get('dialogue_visual_context',[]),rows,ordered_ids)
             audio_context=dialogue_audio_samples(story.get('dialogue_audio_context',[]),rows,ordered_ids)
+            activity_context=dialogue_activity_samples(story.get('dialogue_activity_context',[]),rows,ordered_ids)
+            if activity_context:
+                request_instruction += '\n' + ACTIVITY_DIALOGUE_NOTE + '''
+Each lead lies within 5 seconds of a decision-target utterance. Use it only to notice that a line may
+react to or announce a change, so the line can carry needed context. A lead is not a reason to keep
+a line by itself, nor a reason to add footage or assert what happened.'''
             response = chat(model, request_instruction, {'story': story['summary'],
                 'editorial_focus': compact_editorial_focus(story),
                 'review_feedback': story.get('review_feedback', ''),
@@ -2870,7 +2900,8 @@ into decisions or assume the source neighbors are adjacent in the final playback
                 'reviewed_editing_examples': story.get('reviewed_editing_examples', []),
                 'production_knowledge': story.get('production_knowledge', []),
                 'context': story.get('context', ''), 'sampled_visual_context': visual_context,
-                **({'sampled_audio_context':audio_context} if audio_context else {}), 'transcript': [
+                **({'sampled_audio_context':audio_context} if audio_context else {}),
+                **({'measured_activity_leads':activity_context} if activity_context else {}), 'transcript': [
                     {'id': i, 'start': rows[i]['start_sec'], 'end': rows[i]['end_sec'], 'text': rows[i]['text']}
                     for i in ordered_ids], 'boundary_context': story.get('boundary_context', []),
                 'correction': error}, schema=request_schema,
@@ -2956,6 +2987,8 @@ into decisions or assume the source neighbors are adjacent in the final playback
                      'text':rows[index]['text']} for index in neighbors]}
                 if story.get('dialogue_audio_context'):
                     part['dialogue_audio_context']=dialogue_audio_samples(story['dialogue_audio_context'],rows,group)
+                if story.get('dialogue_activity_context'):
+                    part['dialogue_activity_context']=dialogue_activity_samples(story['dialogue_activity_context'],rows,group)
                 edited=refine_story(model,part,rows)
                 combined['ranges'].extend(edited['ranges'])
                 combined['edit_decisions'].extend(edited['edit_decisions'])
@@ -5437,6 +5470,11 @@ The later global planner decides the full video's topic and structure.'''
         proposed.extend(memory_event_proposals(understanding,rows,proposed,memory_observations,
                                                vision_model=getattr(args,'vision_model',None)))
     dialogue_leads = add_sound_dialogue_proposals(proposed, sound_support, rows) if sound_support else {}
+    if data.get('activity_leads'):
+        for proposal in proposed:
+            near=dialogue_activity_samples(data['activity_leads'],rows,
+                {i for span in proposal.get('ranges',[]) for i in range(span['first'],span['last']+1)})
+            if near:proposal['measured_activity_leads']=near
     discovery_vision=getattr(args,'vision_model',None)
     discovery_source=data.get('project',{}).get('file_path')
     if proposed and discovery_vision:
@@ -5546,8 +5584,10 @@ The later global planner decides the full video's topic and structure.'''
         target_ids={index for span in story['ranges'] for index in range(span['first'],span['last']+1)}
         speech_visual_context=dialogue_visual_samples(speech_visual_context,rows,target_ids)
         speech_audio_context=dialogue_audio_samples(audio_observations,rows,target_ids)
+        speech_activity_context=dialogue_activity_samples(data.get('activity_leads'),rows,target_ids)
         story = {**story, **({'dialogue_visual_context':speech_visual_context} if speech_visual_context else {}),
                  **({'dialogue_audio_context':speech_audio_context} if speech_audio_context else {}),
+                 **({'dialogue_activity_context':speech_activity_context} if speech_activity_context else {}),
                  'selected_editing_rules': (planning_style or {}).get('rules', {}),
                  'reviewed_editing_examples': data.get('reviewed_editing_examples', [])}
         report_progress(args.output, f'편집 후보 {i+1}/{len(selections)} · 대사 정리 및 맥락 검토 중', i, len(selections))

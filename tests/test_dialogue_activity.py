@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from backend.local_ai import dialogue_activity_context, discover_chunk, produce
+from backend.local_ai import (dialogue_activity_context, dialogue_activity_samples, discover_chunk, produce,
+                              refine_story, select_evidence)
 
 
 def lead(peak, kind='scene_change', **extra):
@@ -97,6 +98,91 @@ class ProducerDialogueActivityTest(unittest.TestCase):
             checkpoint.write_text(json.dumps(saved), encoding='utf-8')
             self.run_producer(directory, [lead(104)], calls, identity='weights')
         self.assertEqual(calls, [(0, []), (1, []), (1, [104])])
+
+
+class LaterPlanningActivityTest(unittest.TestCase):
+    rows = [{'start_sec': 10, 'end_sec': 12, 'text': '어 화면 왜 이래'},
+            {'start_sec': 40, 'end_sec': 41, 'text': '다시 됐다'},
+            {'start_sec': 90, 'end_sec': 92, 'text': '끝'}]
+    def setUp(self):
+        self.story = {'summary': '화면 문제', 'context': '맥락', 'reason': '근거', 'independence_score': .5,
+                      'ranges': [{'first': 0, 'last': 1, 'reason': '대사'}]}
+
+    def test_samples_follow_each_utterance_not_the_whole_span(self):
+        leads = [lead(6), lead(4), lead(25), lead(45.5), lead(46.5), lead(91)]
+        self.assertEqual([item['peak_sec'] for item in dialogue_activity_samples(leads, self.rows, [0, 1])],
+                         [6, 45.5])
+        self.assertEqual(dialogue_activity_samples(leads, self.rows, []), [])
+
+    def test_line_editing_sees_only_leads_near_its_lines(self):
+        captured = []
+
+        def chat(_model, instruction, payload, **_):
+            captured.append((instruction, payload))
+            return {'decisions': [{'first': 0, 'last': 1, 'action': 'KEEP', 'reason': '반응'}]}
+        with patch('backend.local_ai.chat', side_effect=chat):
+            refine_story('m', {**self.story, 'dialogue_activity_context': [lead(9), lead(91)]}, self.rows)
+            refine_story('m', self.story, self.rows)
+        (with_leads, payload), (without, plain) = captured
+        self.assertEqual([item['peak_sec'] for item in payload['measured_activity_leads']], [9])
+        self.assertIn('measured_activity_leads', with_leads)
+        self.assertNotIn('measured_activity_leads', plain)
+        self.assertNotIn('measured_activity_leads', without)
+
+    def test_batches_get_their_own_leads_and_a_far_change_keeps_other_batches(self):
+        rows = [{'start_sec': 1, 'end_sec': 2, 'text': '가' * 3100}, {'start_sec': 50, 'end_sec': 51, 'text': '나' * 3100}]
+        story = {**self.story, 'composition_mode': 'longform', 'ranges': [{'first': 0, 'last': 1}]}
+        calls = []
+
+        def chat(_model, _instruction, payload, **_):
+            identity = payload['transcript'][0]['id']
+            calls.append((identity, [item['peak_sec'] for item in payload.get('measured_activity_leads', [])]))
+            return {'decisions': [{'first': identity, 'last': identity, 'action': 'KEEP', 'reason': '대사'}]}
+        with tempfile.TemporaryDirectory() as directory, patch('backend.local_ai.chat', side_effect=chat):
+            checkpoint = Path(directory) / 'batches.json'
+            refine_story('m', {**story, 'dialogue_activity_context': [lead(3), lead(52)]}, rows, checkpoint=checkpoint)
+            refine_story('m', {**story, 'dialogue_activity_context': [lead(3), lead(53)]}, rows, checkpoint=checkpoint)
+        self.assertEqual(calls, [(0, [3]), (1, [52]), (1, [53])])
+
+    def test_topic_planning_sees_leads_on_their_proposal(self):
+        captured = []
+
+        def chat(_model, instruction, payload, **_):
+            captured.append((instruction, payload))
+            return {'stories': [{**self.story, 'evidence_ids': ['e0']}]}
+        with patch('backend.local_ai.chat', side_effect=chat):
+            select_evidence('m', [{**self.story, 'measured_activity_leads': [lead(9)]}], [])
+            select_evidence('m', [self.story], [])
+        (with_leads, payload), (without, plain) = captured
+        self.assertEqual(payload['proposals'][0]['measured_activity_leads'][0]['peak_sec'], 9)
+        self.assertIn('measured_activity_leads', with_leads)
+        self.assertNotIn('measured_activity_leads', plain['proposals'][0])
+        self.assertNotIn('measured_activity_leads', without)
+
+    def test_producer_hands_leads_to_topic_planning_and_line_editing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / 'input.json', Path(directory) / 'output.json'
+            source.write_text(json.dumps({'project': {}, 'transcript': self.rows,
+                                          'activity_leads': [lead(9), lead(60), lead(42)]}), encoding='utf-8')
+            args = SimpleNamespace(input=str(source), output=str(output), ollama_model='m', vision_model=None)
+            selected, refined = [], []
+
+            def select(_model, proposed, _examples, **_):
+                selected.extend(proposed)
+                return [self.story]
+
+            def refine(_model, story, _rows, **_):
+                refined.append(story)
+                return {**story, 'edit_decisions': []}
+            with patch('backend.local_ai.get_local_model_digest', return_value=None), \
+                 patch('backend.local_ai.discover_chunk', side_effect=lambda *_a, **_k: {'stories': [dict(self.story)]}), \
+                 patch('backend.local_ai.select_evidence', side_effect=select), \
+                 patch('backend.local_ai.refine_story', side_effect=refine), \
+                 patch('backend.local_ai.review_edited_story', return_value={
+                     'decision': 'APPROVE', 'kept_ranges': self.story['ranges'], 'removed_ranges': []}):
+                produce(args)
+        self.assertEqual([item['peak_sec'] for item in selected[0]['measured_activity_leads']], [9, 42])
+        self.assertEqual([item['peak_sec'] for item in refined[0]['dialogue_activity_context']], [9, 42])
 
 
 if __name__ == '__main__':
