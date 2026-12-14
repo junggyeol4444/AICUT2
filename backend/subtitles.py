@@ -235,6 +235,23 @@ def _spoken_cues(segment, cut_start, cut_end, max_phrase_characters=24):
     return cues
 
 
+def phrase_onset_sec(segment, phrase, cut_start, cut_end, max_phrase_characters=24):
+    """Source second at which ``phrase`` of ``segment`` starts to show in this cut's word-by-word subtitle
+    (the moment its emphasis colour appears), or None when no displayed line holds the whole phrase."""
+    phrase = str(phrase or '').strip()
+    if not phrase:
+        return None
+    for cue in _spoken_cues(segment, cut_start, cut_end, max_phrase_characters):
+        layout = str(cue.get('layout_text', cue['text'])).strip()
+        text = str(cue['text']).strip()
+        at = layout.find(phrase)
+        # Same rule as the rendered line: the phrase is marked in the reserved layout and
+        # shows once its first character is among the words already spoken.
+        if at >= 0 and layout.startswith(text) and len(text) > at:
+            return max(float(cue['start_sec']), float(segment['start_sec']), float(cut_start))
+    return None
+
+
 def default_subtitle_style(height=1080):
     """Readable presentation preset; not a learned timing/quality threshold."""
     return {'font_name': 'Malgun Gothic', 'font_size': round(height * .056),

@@ -34,3 +34,12 @@ test('a sound effect that comes with a screen caption says so', async () => {
   assert.match(html, /완성 영상 1\.00–1\.40초 · 화면 자막 “헉!”과 함께<br>다람쥐 등장/);
   assert.doesNotMatch(html.split('<p>')[2], /화면 자막/);
 });
+
+test('a sound effect timed to an emphasized subtitle says so', async () => {
+  const { soundEffectPlanHtml } = await import('../src/sound-effects.js');
+  const html = soundEffectPlanHtml({sound_effect_cues: [
+    {name: '띠링', start_sec: 5.6, end_sec: 6, reason: '클리어 순간', with_subtitle_emphasis: '<클리어>'},
+    {name: '띠링', start_sec: 1, end_sec: 1.4, reason: '다람쥐'}]});
+  assert.match(html, /완성 영상 5\.60–6\.00초 · 강조 자막 “&lt;클리어&gt;”이 나올 때<br>클리어 순간/);
+  assert.doesNotMatch(html.split('<p>')[2], /강조 자막/);
+});

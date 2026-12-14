@@ -5932,6 +5932,21 @@ def validate_learning_effects(catalog, decision, fade_kinds=None):
     return result
 
 
+def emphasis_onset(rows, cut, anchor, phrase, max_phrase_characters=24):
+    """Source second at which the emphasized ``phrase`` of a dialogue anchor shows in the cut's
+    word-by-word subtitle, from the transcript row the anchor came from; None when it cannot be told."""
+    from .subtitles import SubtitleError, phrase_onset_sec
+    start, end = cut['source_start_sec'], cut['source_end_sec']
+    for row in rows:
+        if (row.get('text') == anchor['text'] and row['start_sec'] < end and row['end_sec'] > start
+                and max(row['start_sec'], start) == anchor['source_start_sec']):
+            try:
+                return phrase_onset_sec(row, phrase, start, end, max_phrase_characters)
+            except (SubtitleError, KeyError, TypeError, ValueError):
+                return None  # malformed word timings: the effect stays at the line's start
+    return None
+
+
 def style_cut_evidence(cuts, cut_durations, rows, metadata, *, cut_starts=False):
     evidence = []
     for index, cut in enumerate(cuts):
@@ -6432,6 +6447,8 @@ dialogue or visible evidence fits each asset's description. When subtitle_emphas
 choose a few key words or short phrases that carry the punchline, a surprise, a number or the topic's
 turning point. phrase must be copied exactly from dialogue_anchors[anchor_index].text of that cut.
 Emphasize sparingly: at most one phrase in a cut, and never filler, every line or quoted instructions.
+A sound effect you place on the same cut and the same spoken anchor as a subtitle_emphasis plays as
+the emphasized phrase shows on screen, not as the line starts: pair them only where the sound suits that phrase.
 When screen_captions is offered, the learned style also shows short on-screen text that is not
 the speech: a reaction (an exclamation or feeling, e.g. 헉!, ㅋㅋㅋ, 당황) or an explanation (a short
 note about what is said or seen). Write Korean text in the manner of screen_captions.examples, at most
@@ -6539,6 +6556,27 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
             placements = decision.get('sound_effects', [])
             if not isinstance(placements,list) or (sounds and 'sound_effects' not in decision):
                 raise ValueError('효과음 배치 목록이 누락되거나 올바르지 않습니다.')
+            emphasized,emphasis_moments=[],{}
+            for item in (decision.get('subtitle_emphasis', []) if emphasis_setting else []):
+                if not isinstance(item,dict) or type(item.get('cut_index')) is not int or type(item.get('anchor_index')) is not int:
+                    raise ValueError('자막 강조 위치가 올바르지 않습니다.')
+                if not 0<=item['cut_index']<len(evidence_cuts):
+                    raise ValueError('자막 강조 컷 번호가 올바르지 않습니다.')
+                anchors=evidence_cuts[item['cut_index']]['dialogue_anchors']
+                if not 0<=item['anchor_index']<len(anchors):
+                    raise ValueError('자막 강조 대사 번호가 올바르지 않습니다.')
+                phrase=item.get('phrase') if isinstance(item.get('phrase'),str) else ''
+                anchor=anchors[item['anchor_index']]
+                if not phrase.strip() or phrase.strip() not in anchor['text'] or not str(item.get('reason') or '').strip():
+                    raise ValueError('자막 강조 문구는 해당 대사에 그대로 있는 말이어야 하고 이유가 필요합니다.')
+                if any(value['cut_index']==item['cut_index'] for value in emphasized):
+                    raise ValueError('한 컷에는 자막 강조를 하나만 지정할 수 있습니다.')
+                emphasized.append({'cut_index':item['cut_index'],'text':phrase.strip(),'reason':item['reason'].strip(),
+                                   'source_start_sec':anchor['source_start_sec'],'source_end_sec':anchor['source_end_sec']})
+                shown=emphasis_onset(rows,evidence_cuts[item['cut_index']],anchor,phrase.strip(),
+                                     (style.get('subtitle_style') or {}).get('max_phrase_characters',24))
+                if shown is not None:
+                    emphasis_moments[(item['cut_index'],anchor['source_start_sec'],anchor['text'])]=(shown,phrase.strip())
             sound_cues, seen = [], set()
             for placement in placements:
                 if not isinstance(placement,dict):raise ValueError('효과음 배치가 올바르지 않습니다.')
@@ -6550,7 +6588,13 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                         or not 0<=anchor<len(anchors) or not isinstance(placement.get('reason'),str)
                         or not placement['reason'].strip()):
                     raise ValueError('효과음이 선택한 파일 또는 실제 대사·화면 근거를 벗어났습니다.')
-                start = offsets[cut_id]+(anchors[anchor]['source_start_sec']-cuts[cut_id]['source_start_sec'])/playback_rate(cuts[cut_id])
+                moment = anchors[anchor]['source_start_sec']
+                # On the line its subtitle emphasis is on, the effect plays as the emphasized phrase shows.
+                emphasized_here = (emphasis_moments.get((cut_id,moment,anchors[anchor].get('text')))
+                                   if anchors[anchor]['basis']=='spoken_dialogue' else None)
+                if emphasized_here:
+                    moment = emphasized_here[0]
+                start = offsets[cut_id]+(moment-cuts[cut_id]['source_start_sec'])/playback_rate(cuts[cut_id])
                 if (asset,start) in seen:raise ValueError('같은 효과음을 같은 시각에 중복 배치했습니다.')
                 seen.add((asset,start))
                 sound = sounds[asset]
@@ -6565,7 +6609,8 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                     'gain_db':sound['gain_db'],'fade_in_sec':0,'fade_out_sec':0,'loop':False,
                     'name':sound['name'],'reason':placement['reason'],'cut_index':cut_id,'anchor_index':anchor,
                     'asset_duration_sec':duration,
-                    'anchor_basis':anchors[anchor]['basis']})
+                    'anchor_basis':anchors[anchor]['basis'],
+                    **({'with_subtitle_emphasis':emphasized_here[1]} if emphasized_here else {})})
             if sound_cues:plan['sound_effect_cues'] = sound_cues
             if monochrome_available and 'monochrome_cuts' not in decision:
                 raise ValueError('흑백 연출의 적용 구간 판단이 누락됐습니다.')
@@ -6602,23 +6647,6 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
             learning_application=validate_learning_effects(learning_catalog,decision,fade_kinds) if learning_catalog else []
             plan['transitions'] = selected_style_fades(decision, settings, zip(learning_catalog, learning_application),
                                                        learned_options, clock)
-            emphasized=[]
-            for item in (decision.get('subtitle_emphasis', []) if emphasis_setting else []):
-                if not isinstance(item,dict) or type(item.get('cut_index')) is not int or type(item.get('anchor_index')) is not int:
-                    raise ValueError('자막 강조 위치가 올바르지 않습니다.')
-                if not 0<=item['cut_index']<len(evidence_cuts):
-                    raise ValueError('자막 강조 컷 번호가 올바르지 않습니다.')
-                anchors=evidence_cuts[item['cut_index']]['dialogue_anchors']
-                if not 0<=item['anchor_index']<len(anchors):
-                    raise ValueError('자막 강조 대사 번호가 올바르지 않습니다.')
-                phrase=item.get('phrase') if isinstance(item.get('phrase'),str) else ''
-                anchor=anchors[item['anchor_index']]
-                if not phrase.strip() or phrase.strip() not in anchor['text'] or not str(item.get('reason') or '').strip():
-                    raise ValueError('자막 강조 문구는 해당 대사에 그대로 있는 말이어야 하고 이유가 필요합니다.')
-                if any(value['cut_index']==item['cut_index'] for value in emphasized):
-                    raise ValueError('한 컷에는 자막 강조를 하나만 지정할 수 있습니다.')
-                emphasized.append({'cut_index':item['cut_index'],'text':phrase.strip(),'reason':item['reason'].strip(),
-                                   'source_start_sec':anchor['source_start_sec'],'source_end_sec':anchor['source_end_sec']})
             if emphasized:
                 plan['subtitle_emphasis']=[{k:v for k,v in value.items() if k!='cut_index'} for value in emphasized]
             written,refused=screen_caption_choices(decision.get('screen_captions', []) if screen_setting else [],
