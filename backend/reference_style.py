@@ -900,7 +900,10 @@ ENTRANCE_SCALES = tuple(round(0.3 + 0.05 * step, 2) for step in range(15))   # 0
 ENTRANCE_BEFORE_SEC = 0.5      # frames read before the tracked start (the start can be off for fades)
 ENTRANCE_AFTER_SEC = 0.9       # ... and after it; the caption is taken as settled by then
 ENTRANCE_REACH = 2.0           # a slide is searched up to this many caption-box heights away
-ENTRANCE_ANGLES = tuple(sign * step for step in range(5, 61, 5) for sign in (1, -1))   # a turn, in degrees (then to 1 degree)
+# A turn, in degrees: every 5 up to 60 and every 10 up to 180 (then to 1 degree around the best one).
+ENTRANCE_ANGLES = tuple(sign * step for step in (*range(5, 61, 5), *range(70, 181, 10)) for sign in (1, -1)
+                        if sign * step != -180)
+ENTRANCE_SLIGHT_ANGLES = (1, -1, 2, -2, 3, -3, 4, -4)   # tried when the best match is level and in place
 ENTRANCE_SIDEWAYS = 1.0        # a sideways move (a shake) is searched up to this many caption-box heights
 SETTLED_SCORE = 0.8            # a frame matches the settled caption from this share of its own score
 SETTLED_ALPHA = 0.8
@@ -972,7 +975,7 @@ def _turned(template, degrees):
 def match_entrance(edges, template, centre, reach):
     """Best placement of the settled caption's edges in one frame's edges.
 
-    Tries the caption scaled about its centre (a pop), moved up or down (a slide), moved sideways (a
+    Tries the caption scaled about its centre or its top or bottom edge (a pop), moved up or down (a slide), moved sideways (a
     shake) and turned about its centre (a turn). Returns (score, scale, shift, alpha, sideways, angle):
     the correlation, the scale, the vertical shift in pixels (positive: lower than its settled place),
     how strong the caption's edges are compared with the settled frame (about the opacity during a
@@ -980,14 +983,34 @@ def match_entrance(edges, template, centre, reach):
     anticlockwise on screen, as ASS \\frz)."""
     energy = float((template * template).sum()) or 1.0
     best = [(-1.0, 1.0, 0, 0.0, 0, 0)]
+    families = {}
 
-    def consider(scale, shift, sideways=0, angle=0):
+    def consider(scale, shift, sideways=0, angle=0, anchor=0, nudge=(0, 0)):
+        # ``anchor``: -1 or 1 when the caption is made smaller about its top or bottom edge rather than its
+        # middle (a renderer scales about the caption's anchor point; libass about the bottom of a
+        # bottom-aligned line), then turned about its middle. That is still in place: shift 0.
+        # ``nudge``: a turn about a point a few pixels from the box's middle (the renderer's pivot is the
+        # middle of the line's font size, not of the letters seen), also still in place.
+        dx, dy = sideways + nudge[0], shift + nudge[1]
+        if anchor:
+            drop = anchor * (1 - scale) * template.shape[0] / 2
+            dx, dy = dx + drop * math.sin(math.radians(angle)), dy + drop * math.cos(math.radians(angle))
         source = _turned(template, angle) if angle else template
-        placed = place(source, edges.shape, centre[0] + sideways, centre[1] + shift, scale)
+        placed = place(source, edges.shape, centre[0] + dx, centre[1] + dy, scale)
         score = correlation(placed, edges)
-        if score > best[0][0]:
+        family = ('pop' if scale < 1.0 and not angle and not shift and not sideways
+                  else 'turn' if scale == 1.0 and angle and not shift and not sideways else None)
+        better = family and score > families.get(family, (-1.0,))[0]
+        if score > best[0][0] or better:
             alpha = float((placed * edges).sum()) / (float((placed * placed).sum()) or energy)
-            best[0] = (score, scale, shift, alpha, sideways, angle)
+            row = (score, scale, shift, alpha, sideways, angle)
+            if better:
+                families[family] = row
+            if score > best[0][0]:
+                best[0] = row
+                anchors[0] = anchor
+        return score
+    anchors = [0]
     for scale in ENTRANCE_SCALES:
         consider(scale, 0)
     # Shifts coarse to fine: every ``step`` pixels, then every pixel around the best one.
@@ -1000,20 +1023,104 @@ def match_entrance(edges, template, centre, reach):
     for sideways in _sideways_candidates(edges, template, centre, side_limit):
         consider(1.0, 0, sideways)
     for angle in ENTRANCE_ANGLES:
-        consider(1.0, 0, 0, angle)
-    if best[0][1] == 1.0 and best[0][2]:
+        if abs(angle) <= NEAR_ANGLE:
+            consider(1.0, 0, 0, angle)
+    if best[0][0] < CLEAR_MATCH:
+        # Not clearly the caption in place yet: a pop scaled about its top or bottom edge, and far turns.
+        for scale in ENTRANCE_SCALES[:-1]:
+            consider(scale, 0, anchor=1)
+            consider(scale, 0, anchor=-1)
+        for angle in ENTRANCE_ANGLES:
+            if abs(angle) > NEAR_ANGLE:
+                consider(1.0, 0, 0, angle)
+    if best[0][1] == 1.0 and not best[0][4] and not best[0][5]:
+        # Also around no shift: a shake up and down of a few pixels falls between the coarse steps.
         around = best[0][2]
         for shift in range(max(-limit, around - step + 1), min(limit, around + step - 1) + 1):
             if shift and shift != around:
                 consider(1.0, shift)
-    # A turn found coarsely is refined to the degree. Only then: a slight turn looks almost like the
-    # settled caption and would take frames of a pop or a fade from them.
-    around = best[0][5]
+    # A caption that grows while it turns: when the frame already matched smaller or turned (not the
+    # settled caption), every coarse angle at the size that matched best unturned. Up to a quarter turn
+    # when it matched smaller but level: a small caption (a box above all) can match about as well
+    # turned half round.
+    # Only for a frame that already matches the caption at all (before it shows, frames match noise).
+    detail = best[0][0] >= ENTRANCE_DETAIL_SCORE
+    if detail and 'pop' in families and (best[0][1] < 1.0 or best[0][5]):
+        pop_scale = families['pop'][1]
+        widest = 180 if best[0][5] else 90
+        for anchor in (0, 1, -1):
+            for angle in ENTRANCE_ANGLES:
+                if abs(angle) <= widest:
+                    consider(pop_scale, 0, 0, angle, anchor)
+        # A large turn hides the caption's size from the unturned tries: every size at the best angle.
+        if best[0][5]:
+            angle = best[0][5]
+            for scale in ENTRANCE_SCALES[:-1]:
+                for anchor in (0, 1, -1):
+                    consider(scale, 0, 0, angle, anchor)
+    # A turn found coarsely is refined to the degree, at the size it matched best. Only then: a slight
+    # turn looks almost like the settled caption and would take frames of a pop or a fade from them.
+    around, scale = best[0][5], best[0][1]
     if around:
-        for angle in range(around - 3, around + 4):
+        reach_degrees = 3 if abs(around) <= 60 else 5
+        for angle in range(around - reach_degrees, around + reach_degrees + 1):
+            angle = _normal_angle(angle)
             if angle and angle != around:
-                consider(1.0, 0, 0, angle)
+                consider(scale, 0, 0, angle, anchors[0] if scale < 1.0 else 0)
+        if detail and best[0][1] < 1.0:
+            # Growing while it turns: the size to the nearest step as well.
+            around, scale = best[0][5], best[0][1]
+            for size in (round(scale - 0.05, 2), round(scale + 0.05, 2)):
+                if ENTRANCE_SCALES[0] <= size < 1.0:
+                    for angle in (around - 2, around, around + 2):
+                        angle = _normal_angle(angle)
+                        if angle:
+                            consider(size, 0, 0, angle, anchors[0])
+        # The pivot: a few pixels either way, then the angle again to the degree around the best; for
+        # the best turn at full size too when a smaller one matched best.
+        tries = [(best[0][1], best[0][5], anchors[0])] if detail else []
+        if detail and best[0][1] < 1.0 and 'turn' in families:
+            tries.append((1.0, families['turn'][5], 0))
+        # Turned half round, a caption's edges look much the same, and the pivot off the middle tells
+        # the two apart only once it is found: far turns are tried half round as well.
+        tries += [(scale, _normal_angle(around + 180), anchor) for scale, around, anchor in tries
+                  if abs(around) >= HALF_ROUND_CHECK]
+        for scale, around, anchor in tries:
+            scores = {(nudge_x, nudge_y): consider(scale, 0, 0, around, anchor, (nudge_x, nudge_y))
+                      for nudge_x in TURN_NUDGES for nudge_y in TURN_NUDGES if nudge_x or nudge_y}
+            nudge = max(scores, key=scores.get)
+            for angle in (around - 2, around - 1, around + 1, around + 2):
+                angle = _normal_angle(angle)
+                if angle:
+                    consider(scale, 0, 0, angle, anchor, nudge)
+    elif best[0][1] == 1.0 and abs(best[0][2]) <= 2 and not best[0][4]:
+        # Level and in place: a turn of a few degrees (smaller than the coarse steps) can match better.
+        for angle in ENTRANCE_SLIGHT_ANGLES:
+            consider(1.0, 0, 0, angle)
+    # Smaller and turned has to match clearly better than either alone: a turned caption's edges are
+    # blurred by the turn, so a slightly smaller one can match it a little better, and a small caption
+    # (a box above all) can match about as well turned half round.
+    if best[0][1] < 1.0 and best[0][5]:
+        alone = max((families[name] for name in ('pop', 'turn') if name in families), key=lambda row: row[0],
+                    default=None)
+        if alone and best[0][0] < TURN_SIZE_MARGIN * alone[0]:
+            return alone
     return best[0]
+
+
+TURN_SIZE_MARGIN = 1.05
+POP_ANGLE_NOISE = 5
+NEAR_ANGLE = 60                # coarse turns tried on every frame; farther ones only on a frame that
+CLEAR_MATCH = 0.8              # matched nothing this well (the settled caption matches about 0.95)
+ENTRANCE_DETAIL_SCORE = 0.15   # the lowest match an entrance frame is counted at (classify_entrance)
+TURN_NUDGES = (-4, -2, 0, 2, 4)
+HALF_ROUND_CHECK = 45
+
+
+def _normal_angle(angle):
+    """The same turn in (-180, 180] degrees."""
+    angle = ((angle + 180) % 360) - 180
+    return 180 if angle == -180 else angle
 
 
 SIDEWAYS_CANDIDATES = 3        # sideways shifts tried in full, picked from the column profile
@@ -1151,8 +1258,9 @@ def classify_entrance(rows, fps, box_height, reveals=None):
     strength. The frames just before show how it came in: drawn from the left a little more each
     frame (typing), smaller and growing (pop), moved and coming back (slide), in place but faint and
     strengthening (fade), turned and coming back to level (rotate, ``start_degrees`` as ASS \\frz),
-    moved from side to side and settling (shake, ``shake_ratio`` of the box height and ``shake_hz``
-    full swings a second). Each of those frames must differ from the next one (a held previous caption
+    smaller and turned, growing and coming back to level together (pop_rotate), moved from side to side
+    and settling (shake, ``shake_ratio`` of the box height and ``shake_hz`` full swings a second) or up
+    and down the same way (shake_vertical). Each of those frames must differ from the next one (a held previous caption
     or a still background does not move). One frame from nothing to settled is no effect; anything
     else is 'other'."""
     if not rows:
@@ -1176,6 +1284,7 @@ def classify_entrance(rows, fps, box_height, reveals=None):
         index -= 1
     if index == 0:
         return None        # already on screen when the window starts: its start was not seen
+    rows = _unwrapped(rows, index)
 
     step = max(1, int(round(fps / 30)))
 
@@ -1191,13 +1300,41 @@ def classify_entrance(rows, fps, box_height, reveals=None):
         return found[::-1]
     # The first frame of an entrance often matches too weakly to be counted (the caption is at its
     # smallest or faintest), so a length counts one frame more than the frames that were seen.
+    # Growing while turning back to level (pop_rotate), checked first: a pop's run stops at a turned frame.
+    both = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and abs(_sideways(row)) <= 1
+                  and row[1] <= after[1] + 0.1
+                  and (not _angle(after) or not _angle(row) or (_angle(row) > 0) == (_angle(after) > 0)))
+    both_angles = [abs(_angle(row)) for row in both]
+    if (len(both) >= 2 and min(row[1] for row in both) <= 0.85
+            and max(row[1] for row in both) - min(row[1] for row in both) >= 0.1
+            and sum(1 for row in both if _angle(row) and row[1] < 0.97) >= 2
+            and both_angles[0] >= 3 and both_angles[0] >= max(both_angles) - 5):
+        seen = float(min(row[1] for row in both[:2]))
+        return {'kind': 'pop_rotate', 'frames': len(both), 'duration_sec': round((len(both) + 1) / fps, 3),
+                'start_scale': round(max(ENTRANCE_SCALES[0], seen - (1 - seen) / len(both)), 2),
+                'start_degrees': float(_angle(both[0]))}
     # A pop grows towards full size; its last frame can already match at full size without being settled.
-    pop = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and row[1] <= after[1] + 0.1 and _level(row))
+    # A small caption can match a few degrees turned about as well as level (not a turn: those came first).
+    pop = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and row[1] <= after[1] + 0.1
+                 and abs(_sideways(row)) <= 1 and abs(_angle(row)) <= POP_ANGLE_NOISE)
     # Each run must change within itself: two frames of a held previous caption next to the new one do not.
     if len(pop) >= 2 and min(row[1] for row in pop) <= 0.85 and max(row[1] for row in pop) - min(row[1] for row in pop) >= 0.1:
         seen = float(min(row[1] for row in pop[:2]))
         return {'kind': 'pop', 'frames': len(pop), 'duration_sec': round((len(pop) + 1) / fps, 3),
                 'start_scale': round(max(ENTRANCE_SCALES[0], seen - (1 - seen) / len(pop)), 2)}
+    # Up and down, in place sideways and level, settling (a vertical shake); before slides, whose run
+    # can be the last swing of it.
+    # A frame caught between two places can match a turn of a degree or two better than either place.
+    bounce = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(_sideways(row)) <= 1
+                    and abs(_angle(row)) <= 2)
+    heights = [row[2] for row in bounce]
+    signs = [1 if height > 0 else -1 for height in heights if abs(height) >= 2]
+    vertical_turns = sum(1 for first, second in zip(signs, signs[1:]) if first != second)
+    if len(bounce) >= 3 and vertical_turns >= 2 and max(abs(height) for height in heights) >= 3:
+        span = (len(bounce) + 1) / fps
+        return {'kind': 'shake_vertical', 'frames': len(bounce), 'duration_sec': round(span, 3),
+                'shake_ratio': round(max(abs(height) for height in heights) / box_height, 3),
+                'shake_hz': round((vertical_turns + 1) / (2 * span), 2)}
     # A slide comes back towards its place; its last frames can already be within a pixel of it.
     slide = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) >= abs(after[2]) and _level(row)
                    and (after[2] == 0 or row[2] == 0 or (row[2] > 0) == (after[2] > 0)))
@@ -1213,11 +1350,13 @@ def classify_entrance(rows, fps, box_height, reveals=None):
     # A turn comes back towards level, from one side. Near level a frame's angle is uncertain by a few
     # degrees (a turn of one or two degrees can match best as a shift of a pixel or two), so the run only
     # has to stay on one side and come down overall.
-    turn = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) <= (1 if _angle(row) else 3)
+    # A turned frame can match a step smaller (the turn blurs its edges; growing while turning came first).
+    turn = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= (0.9 if _angle(row) else 0.97)
+                  and abs(row[2]) <= (1 if _angle(row) else 3)
                   and abs(_sideways(row)) <= 1
                   and (not _angle(after) or not _angle(row) or (_angle(row) > 0) == (_angle(after) > 0)))
     angles = [abs(_angle(row)) for row in turn]
-    if (len(turn) >= 2 and angles[0] >= 6 and angles[0] - angles[-1] >= 3 and angles[0] >= max(angles) - 2
+    if (len(turn) >= 2 and angles[0] >= 3 and angles[0] - angles[-1] >= 2 and angles[0] >= max(angles) - 2
             and float(np.polyfit(np.arange(len(angles) + 1), np.array(angles + [0.0]), 1)[0]) < 0):
         return {'kind': 'rotate', 'frames': len(turn), 'duration_sec': round((len(turn) + 1) / fps, 3),
                 'start_degrees': float(_angle(turn[0]))}
@@ -1236,7 +1375,28 @@ def classify_entrance(rows, fps, box_height, reveals=None):
     # to it in one frame.
     if last[0] < 0.5 * reference or index <= step or not _moving(rows[index - 1 - step], last):
         return {'kind': 'none', 'frames': 0, 'duration_sec': 0.0}
-    return {'kind': 'other', 'frames': 0, 'duration_sec': None}
+    # How far the frames before it were turned, when they matched the caption at all: a caption turned
+    # far can reach out of the measured region (backend/reference_style_worker.py measures it again).
+    turned = [abs(_angle(row)) for row in rows[:index] if row[0] >= 0.3]
+    return {'kind': 'other', 'frames': 0, 'duration_sec': None, 'largest_turn': float(max(turned, default=0))}
+
+
+def _unwrapped(rows, index):
+    """The rows before ``index`` with each turn made continuous with the next frame's: a caption's edges
+    turned half round look almost the same, so a frame turned 120 degrees can match best at -60. Going
+    back from the settled caption, an angle that jumps more than a quarter turn from the next frame's
+    is taken half a turn round (the result can pass 180)."""
+    rows = list(rows)
+    later = 0.0
+    for position in range(index - 1, -1, -1):
+        row = rows[position]
+        angle = _angle(row)
+        if angle:
+            angle = min((angle, angle + 180, angle - 180), key=lambda value: abs(value - later))
+            if angle != _angle(row):
+                rows[position] = tuple(row[:5]) + (angle,) + tuple(row[6:])
+            later = angle
+    return rows
 
 
 def entrance_summary(entrances):

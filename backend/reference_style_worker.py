@@ -261,7 +261,7 @@ def _entrance_choice(tracks, width, height, limit=None):
 
 
 def entrance_pass(request, tracks, size):
-    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / turn / shake / fade /
+    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / turn / turn while growing / shake sideways or up and down / fade /
     typing / none).
 
     Reads the caption's region at the file's own frame rate from ENTRANCE_BEFORE_SEC before its
@@ -274,38 +274,22 @@ def entrance_pass(request, tracks, size):
     for count, track in enumerate(chosen):
         x0, y0, x1, y1 = track['box']
         box_height = max(4.0, y1 - y0)
-        pad, reach = 0.2 * box_height, rs.ENTRANCE_REACH * box_height
-        left, top = max(0, int(x0 - pad - 0.1 * (x1 - x0))), max(0, int(y0 - pad - reach))
-        right, bottom = min(width, int(x1 + pad + 0.1 * (x1 - x0))), min(height, int(y1 + pad + reach))
-        # Halve big regions: the edges of a caption survive it and the search is four times faster.
-        factor = 2 if box_height >= 40 else 1
-        start = track['start_sec'] - rs.ENTRANCE_BEFORE_SEC
-        frames = _clip(request['ffmpeg'], request['video'], start,
-                       rs.ENTRANCE_BEFORE_SEC + min(rs.ENTRANCE_AFTER_SEC, track['end_sec'] - track['start_sec'] - 0.1),
-                       f'scale={width}:{height}', (left, top, right - left, bottom - top))
-        if len(frames) < 4:
-            continue
-        if factor == 2:
-            frames = [rs._small(frame) for frame in frames]
-        edges = [rs.edge_map(frame) for frame in frames]
-        # The settled caption's own edges: the median over its last frames keeps the still caption and
-        # weakens a moving background behind it.
-        settled = np.median(np.stack(edges[-min(8, max(1, len(edges) // 4)):]), axis=0)
-        box = [int((x0 - pad - left) / factor), int((y0 - pad - top) / factor),
-               int((x1 + pad - left) / factor), int((y1 + pad - top) / factor)]
-        template = settled[max(0, box[1]):box[3], max(0, box[0]):box[2]]
-        if template.size < 16 or float(template.std()) < 1.0:
-            continue
-        centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
-        rows = [rs.match_entrance(frame, template, centre, reach / factor) for frame in edges]
-        reveals = [rs.reveal_profile(frame, template, centre) for frame in edges]
-        entrance = rs.classify_entrance(rows, fps, box_height / factor, reveals)
+        entrance = _entrance_of(request, track, size, fps, box_height, tall=False)
+        if entrance and _turned_far(entrance):
+            # Turned by more than the region holds (a caption turned upright is as tall as it is wide):
+            # measured again in a region that holds it at any angle.
+            again = _entrance_of(request, track, size, fps, box_height, tall=True)
+            # Kept when it saw the turn at least as far: the taller region only adds what the first cut off.
+            if (again and again['kind'] in ('rotate', 'pop_rotate')
+                    and abs(again['start_degrees']) >= abs(entrance.get('start_degrees') or 0)):
+                entrance = again
         if entrance:
             if entrance.get('shift_ratio') is not None:
                 entrance['shift_frame_ratio'] = round(entrance['shift_ratio'] * box_height / height, 4)
             if entrance.get('shake_ratio') is not None:
-                # A shake moves sideways: its size as a share of the frame's width.
-                entrance['shake_frame_ratio'] = round(entrance['shake_ratio'] * box_height / width, 4)
+                # A shake's size as a share of the frame's width (sideways) or height (up and down).
+                across = height if entrance['kind'] == 'shake_vertical' else width
+                entrance['shake_frame_ratio'] = round(entrance['shake_ratio'] * box_height / across, 4)
             letters = len(''.join(str(track.get('text') or '').split()))
             if entrance['kind'] == 'typing' and letters:
                 # Typing speed in letters per second: the read text's letters times the drawn share per second.
@@ -314,6 +298,54 @@ def entrance_pass(request, tracks, size):
         if count % 6 == 0:
             progress(f'자막 등장 방식 재는 중 {count + 1}/{len(chosen)}')
     return tracks
+
+
+TURNED_FAR_DEGREES = 45      # a caption turned this far may reach out of the normal entrance region
+
+
+def _turned_far(entrance):
+    if entrance['kind'] in ('rotate', 'pop_rotate'):
+        return abs(entrance.get('start_degrees') or 0) >= TURNED_FAR_DEGREES
+    return entrance['kind'] == 'other' and abs(entrance.get('largest_turn') or 0) >= TURNED_FAR_DEGREES
+
+
+def _entrance_of(request, track, size, fps, box_height, *, tall):
+    """One caption's entrance (backend/reference_style.py classify_entrance), or None. ``tall``: the region reaches half the caption's width above and below its middle
+    as well, so a caption turned upright stays inside it."""
+    import numpy as np
+    width, height = size
+    x0, y0, x1, y1 = track['box']
+    pad, reach = 0.2 * box_height, rs.ENTRANCE_REACH * box_height
+    above = below = reach
+    if tall:
+        half = (x1 - x0) / 2 + pad
+        middle = (y0 + y1) / 2
+        above, below = max(reach, half - (middle - y0) + pad), max(reach, half - (y1 - middle) + pad)
+    left, top = max(0, int(x0 - pad - 0.1 * (x1 - x0))), max(0, int(y0 - pad - above))
+    right, bottom = min(width, int(x1 + pad + 0.1 * (x1 - x0))), min(height, int(y1 + pad + below))
+    # Halve big regions: the edges of a caption survive it and the search is four times faster.
+    factor = 2 if box_height >= 40 else 1
+    start = track['start_sec'] - rs.ENTRANCE_BEFORE_SEC
+    frames = _clip(request['ffmpeg'], request['video'], start,
+                   rs.ENTRANCE_BEFORE_SEC + min(rs.ENTRANCE_AFTER_SEC, track['end_sec'] - track['start_sec'] - 0.1),
+                   f'scale={width}:{height}', (left, top, right - left, bottom - top))
+    if len(frames) < 4:
+        return None
+    if factor == 2:
+        frames = [rs._small(frame) for frame in frames]
+    edges = [rs.edge_map(frame) for frame in frames]
+    # The settled caption's own edges: the median over its last frames keeps the still caption and
+    # weakens a moving background behind it.
+    settled = np.median(np.stack(edges[-min(8, max(1, len(edges) // 4)):]), axis=0)
+    box = [int((x0 - pad - left) / factor), int((y0 - pad - top) / factor),
+           int((x1 + pad - left) / factor), int((y1 + pad - top) / factor)]
+    template = settled[max(0, box[1]):box[3], max(0, box[0]):box[2]]
+    if template.size < 16 or float(template.std()) < 1.0:
+        return None
+    centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+    rows = [rs.match_entrance(frame, template, centre, reach / factor) for frame in edges]
+    reveals = [rs.reveal_profile(frame, template, centre) for frame in edges]
+    return rs.classify_entrance(rows, fps, box_height / factor, reveals)
 
 
 MAX_FONT_SAMPLES = 4         # one-line captions per group compared with every installed font

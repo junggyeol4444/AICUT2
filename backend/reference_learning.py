@@ -166,9 +166,12 @@ def learned_entrance(summaries):
 
 ENTRANCE_LABELS = {'none': '효과 없이 바로', 'pop': '작게 시작해 커지며(팝)', 'slide_up': '아래에서 올라오며',
                    'slide_down': '위에서 내려오며', 'rotate': '기울어진 채 나와 바로 서며(회전)',
-                   'shake': '좌우로 흔들리다 멈추며(흔들림)', 'fade': '흐리게 시작해 또렷해지며(페이드)',
+                   'pop_rotate': '작고 기울어진 채 커지며 바로 서며(팝+회전)',
+                   'shake': '좌우로 흔들리다 멈추며(흔들림)', 'shake_vertical': '위아래로 흔들리다 멈추며(흔들림)',
+                   'fade': '흐리게 시작해 또렷해지며(페이드)',
                    'typing': '한 글자씩 나타나며(타자)', 'other': '그 밖의 방식으로'}
-ENTRANCES_MADE = ('pop', 'slide_up', 'slide_down', 'rotate', 'shake', 'fade', 'typing', 'none')
+ENTRANCES_MADE = ('pop', 'slide_up', 'slide_down', 'rotate', 'pop_rotate', 'shake', 'shake_vertical', 'fade', 'typing',
+                  'none')
 TYPING_CPS_RANGE = (3.0, 40.0)
 SHAKE_HZ_RANGE = (1.0, 15.0)     # a shake measured at 30 frames a second shows at most 15 swings a second
 
@@ -177,9 +180,10 @@ def entrance_style(entrance, position):
     """Subtitle settings (backend/subtitles.py AssStyle) that reproduce a learned entrance, or {}.
 
     ``position`` is the caption's anchor point (x, y) in the 1080p reference, needed for a slide, a
-    turn and a shake. The renderer has pop, slide up or down, turn, shake, fade-in and typing; another
-    way is not reproduced. Typing needs its measured speed (letters per second), a turn its starting
-    angle and a shake its size and speed."""
+    turn and a shake. The renderer has pop, slide up or down, turn, turn while growing, shake (sideways or
+    up and down), fade-in and typing; another way is not reproduced. Typing needs its measured speed
+    (letters per second), a turn its starting angle (and its starting size when it also grows) and a
+    shake its size and speed."""
     if not entrance or entrance.get('kind') not in ENTRANCES_MADE or entrance['kind'] == 'none':
         return {}
     if entrance['kind'] == 'typing':
@@ -203,13 +207,23 @@ def entrance_style(entrance, position):
         return {'animation': 'rotate', 'animation_ms': milliseconds,
                 'rotate_degrees': round(min(180.0, max(-180.0, float(angle))), 1),
                 'position_x': position[0], 'position_y': position[1]}
-    if entrance['kind'] == 'shake':
+    if entrance['kind'] == 'pop_rotate':
+        angle, scale = entrance.get('start_degrees'), entrance.get('start_scale')
+        if type(angle) not in (int, float) or abs(angle) < 1 or type(scale) not in (int, float) or not 0 < scale < 1:
+            return {}
+        return {'animation': 'pop_rotate', 'animation_ms': milliseconds,
+                'pop_scale_percent': round(min(95.0, max(30.0, scale * 100)), 1),
+                'rotate_degrees': round(min(180.0, max(-180.0, float(angle))), 1),
+                'position_x': position[0], 'position_y': position[1]}
+    if entrance['kind'] in ('shake', 'shake_vertical'):
         size, speed = entrance.get('shake_frame_ratio'), entrance.get('shake_hz')
         if type(size) not in (int, float) or size <= 0 or type(speed) not in (int, float) or speed <= 0:
             return {}
+        vertical = entrance['kind'] == 'shake_vertical'
         return {'animation': 'shake', 'animation_ms': milliseconds,
-                'shake_px': round(min(200.0, max(2.0, size * REFERENCE_WIDTH)), 1),
+                'shake_px': round(min(200.0, max(2.0, size * (REFERENCE_HEIGHT if vertical else REFERENCE_WIDTH))), 1),
                 'shake_hz': round(min(SHAKE_HZ_RANGE[1], max(SHAKE_HZ_RANGE[0], float(speed))), 1),
+                'shake_axis': 'y' if vertical else 'x',
                 'position_x': position[0], 'position_y': position[1]}
     return {'fade_in_ms': milliseconds}
 
@@ -480,13 +494,14 @@ def describe(style):
     if entrance:
         label = ENTRANCE_LABELS.get(entrance['kind'], entrance['kind'])
         detail = (f' {_number(entrance["duration_sec"], 2)}초' if entrance.get('duration_sec') and entrance['kind'] != 'typing' else '') + (
-            f', 시작 크기 {round(entrance["start_scale"] * 100)}%' if entrance['kind'] == 'pop' and entrance.get('start_scale') else '') + (
+            f', 시작 크기 {round(entrance["start_scale"] * 100)}%' if entrance['kind'] in ('pop', 'pop_rotate') and entrance.get('start_scale') else '') + (
             f' 초당 {_number(entrance["chars_per_sec"])}자' if entrance['kind'] == 'typing' and entrance.get('chars_per_sec') else '') + (
             f', 시작 각도 {_number(abs(entrance["start_degrees"]))}도 '
             f'{"시계 반대 방향" if entrance["start_degrees"] > 0 else "시계 방향"}으로 기운 채'
-            if entrance['kind'] == 'rotate' and entrance.get('start_degrees') else '') + (
-            f', 폭 화면 너비의 {_number(entrance["shake_frame_ratio"] * 100)}%, 초당 {_number(entrance["shake_hz"])}번'
-            if entrance['kind'] == 'shake' and entrance.get('shake_frame_ratio') and entrance.get('shake_hz') else '')
+            if entrance['kind'] in ('rotate', 'pop_rotate') and entrance.get('start_degrees') else '') + (
+            f', 폭 화면 {"높이" if entrance["kind"] == "shake_vertical" else "너비"}의 '
+            f'{_number(entrance["shake_frame_ratio"] * 100)}%, 초당 {_number(entrance["shake_hz"])}번'
+            if entrance['kind'] in ('shake', 'shake_vertical') and entrance.get('shake_frame_ratio') and entrance.get('shake_hz') else '')
         if entrance['kind'] not in ENTRANCES_MADE or not entrance_style(entrance, (0, 0)) and entrance['kind'] != 'none':
             state = '이 방식은 만들 수 없어 쓰지 않음'
         elif style.get('subtitle_style'):

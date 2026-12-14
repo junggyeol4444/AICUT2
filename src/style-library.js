@@ -2,7 +2,8 @@ import { soundEffectsHtml, soundEffectsPayload } from './sound-effects.js';
 import { pictureEffectsHtml, pictureEffectsPayload } from './picture-effects.js';
 const animations = [['none','없음'],['pop','작게 시작해 커지기'],['slide_up','아래에서 올라오기 (위치 지정 필요)'],
   ['slide_down','위에서 내려오기 (위치 지정 필요)'],['rotate','기울어진 채 나와 바로 서기(회전, 위치·시작 각도 필요)'],
-  ['shake','좌우로 흔들리다 멈추기(흔들림, 위치·폭·빠르기 필요)'],
+  ['pop_rotate','작고 기울어진 채 커지며 바로 서기(팝+회전, 위치·시작 크기·시작 각도 필요)'],
+  ['shake','흔들리다 멈추기(흔들림, 위치·폭·빠르기·방향 필요)'],
   ['typing','한 글자씩 나타나기(타자, 초당 글자 수 필요)']];
 const animationNumbers = {animation_ms:'등장 효과 시간(ms)',pop_scale_percent:'시작 크기(%)',slide_px:'올라오거나 내려오는 거리(px)',
   rotate_degrees:'회전 시작 각도(도, +는 시계 반대 방향)',shake_px:'흔들림 폭(px)',shake_hz:'흔들림 빠르기(초당 번)',
@@ -54,6 +55,7 @@ export function styleEditorHtml(style, labels, escape) {
     ${['primary_color','outline_color'].map((key,i)=>`<label>${i?'외곽선 색':'글자 색'}<input type="color" data-editor-subtitle="${key}" data-editor-alpha="${escape(sub[key]?.slice(2,4)||'00')}" value="${hexColor(sub[key]||(i?'&H00000000':'&H00FFFFFF'))}"></label>`).join('')}
     <label><input type="checkbox" data-editor-subtitle="bold" ${sub.bold?'checked':''}>굵게</label>
     <label>구절 등장 효과<select data-editor-subtitle-animation>${animations.map(([value,label])=>`<option value="${value}" ${(sub.animation||'none')===value?'selected':''}>${label}</option>`).join('')}</select></label>
+    <label>흔들림 방향<select data-editor-subtitle-shake-axis>${[['x','좌우'],['y','위아래']].map(([value,label])=>`<option value="${value}" ${(sub.shake_axis||'x')===value?'selected':''}>${label}</option>`).join('')}</select></label>
     ${numberFields(animationNumbers,sub,'subtitle')}</details>
     <details><summary>음악·화면 효과 설정</summary><p>화면 페이드 시간을 비우면 승인한 학습 예시의 방향과 길이를 참고합니다. 직접 길이를 지정할 수 있고, 0을 입력하면 화면 페이드를 끕니다.</p>
     <label>BGM 파일<input data-editor-bgm readonly value="${escape(effects.bgm_path||'')}"></label>
@@ -79,7 +81,9 @@ export function styleEditorPayload(panel) {
     }
     const animation=one('[data-editor-subtitle-animation]')?.value;
     if(animation&&animation!=='none')subtitle_style.animation=animation;
-    else for(const key of ['animation','animation_ms','pop_scale_percent','slide_px','rotate_degrees','shake_px','shake_hz','typing_cps'])delete subtitle_style[key];
+    else for(const key of ['animation','animation_ms','pop_scale_percent','slide_px','rotate_degrees','shake_px','shake_hz','shake_axis','typing_cps'])delete subtitle_style[key];
+    if(subtitle_style.animation==='shake')subtitle_style.shake_axis=one('[data-editor-subtitle-shake-axis]')?.value==='y'?'y':'x';
+    else delete subtitle_style.shake_axis;
     if(subtitle_style.animation_ms!==undefined)subtitle_style.animation_ms=Math.round(subtitle_style.animation_ms);
   }
   const render_settings=Object.fromEntries(all('[data-editor-effect]').filter(e=>e.value!=='').map(e=>[e.dataset.editorEffect,Number(e.value)]));

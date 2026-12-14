@@ -238,8 +238,34 @@ test('turned and shaking entrances are named with their size and can be chosen i
   const { styleEditorHtml } = await import('../src/style-library.js');
   const html = styleEditorHtml({style_id: 's', name: 'n', category: 'c',
     subtitle_style: {animation: 'shake', shake_px: 20, shake_hz: 6, rotate_degrees: 0}}, {}, value => String(value));
-  assert.match(html, /<option value="shake" selected>좌우로 흔들리다 멈추기/);
+  assert.match(html, /<option value="shake" selected>흔들리다 멈추기/);
   assert.match(html, /<option value="slide_down" >위에서 내려오기/);
   assert.match(html, /흔들림 폭\(px\)<input type="number" step="any" data-editor-subtitle="shake_px" value="20">/);
   assert.match(html, /회전 시작 각도\(도, \+는 시계 반대 방향\)<input/);
+});
+
+test('a caption growing while it turns and a shake up and down are named and kept by the style editor', async () => {
+  const { entranceText } = await import('../src/reference-learning.js');
+  assert.match(entranceText({kind: 'pop_rotate', measured: 3, share: 1, duration_sec: 0.4, start_scale: 0.5, start_degrees: -35,
+    kinds: {pop_rotate: 3}}), /등장: 작고 기울어진 채 커지며 바로 서며\(팝\+회전\) \(0\.4초, 시작 크기 50%, 시작 각도 35도\)/);
+  assert.match(entranceText({kind: 'shake_vertical', measured: 3, share: 1, duration_sec: 0.5, shake_frame_ratio: 0.019,
+    shake_hz: 6, kinds: {shake_vertical: 3}}), /등장: 위아래로 흔들리다 멈추며\(흔들림\) \(0\.5초, 폭 화면 높이의 1\.9%, 초당 6번\)/);
+  const { styleEditorHtml, styleEditorPayload } = await import('../src/style-library.js');
+  const html = styleEditorHtml({style_id: 's', name: 'n', category: 'c',
+    subtitle_style: {animation: 'shake', shake_px: 20, shake_hz: 6, shake_axis: 'y'}}, {}, value => String(value));
+  assert.match(html, /<option value="pop_rotate" >작고 기울어진 채 커지며 바로 서기/);
+  assert.match(html, /흔들림 방향<select data-editor-subtitle-shake-axis><option value="x" >좌우<\/option><option value="y" selected>위아래/);
+  const field = (value, extra = {}) => ({value, dataset: {}, ...extra});
+  const panel = animation => {
+    const one = {'[data-editor-name]': field('n'), '[data-editor-category]': field('c'),
+      '[data-editor-subtitle-enabled]': {checked: true}, '[data-editor-subtitle-animation]': field(animation),
+      '[data-editor-subtitle-shake-axis]': field('y'), '[data-editor-bgm]': field('')};
+    const all = {'[data-editor-subtitle]': [field('20', {type: 'number', dataset: {editorSubtitle: 'shake_px'}}),
+      field('6', {type: 'number', dataset: {editorSubtitle: 'shake_hz'}})]};
+    return {querySelector: selector => one[selector] ?? null, querySelectorAll: selector => all[selector] ?? []};
+  };
+  const shaking = styleEditorPayload(panel('shake')).subtitle_style;
+  assert.deepEqual([shaking.animation, shaking.shake_axis, shaking.shake_px], ['shake', 'y', 20]);
+  assert.equal('shake_axis' in styleEditorPayload(panel('pop_rotate')).subtitle_style, false);
+  assert.equal('shake_axis' in styleEditorPayload(panel('none')).subtitle_style, false);
 });
