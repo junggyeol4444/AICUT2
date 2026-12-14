@@ -261,11 +261,41 @@ def stories_schema(evidence_ids=None, transcript_ids=None):
         'required': ['stories'], 'additionalProperties': False}
 
 
+ACTIVITY_LEAD_KEYS=('start_sec','end_sec','peak_sec','kind','z','value','baseline','unit','also','screen')
+# A measured change just before the first or after the last line of a window can still be what
+# the speech reacts to (or what it announces), so a window also takes leads this close to it.
+DIALOGUE_ACTIVITY_PAD_SEC=5.0
+
+
+def activity_lead_view(lead):
+    """The measured fields of a picture-change / loudness lead, without stored notes."""
+    return {key:lead[key] for key in ACTIVITY_LEAD_KEYS if key in lead}
+
+
+def dialogue_activity_context(leads, start, end, pad=DIALOGUE_ACTIVITY_PAD_SEC):
+    """Leads whose peak lies within ``pad`` seconds of a transcript window, in time order."""
+    chosen=[]
+    for lead in leads or []:
+        peak=lead.get('peak_sec') if isinstance(lead,dict) else None
+        if type(peak) not in (int,float) or not math.isfinite(peak):continue
+        if start-pad<=peak<=end+pad:chosen.append(activity_lead_view(lead))
+    return sorted(chosen,key=lambda item:item['peak_sec'])
+
+
 def discover_chunk(model, instruction, chunk, examples, keep_alive, broadcast_context=None, visual_context=None,
-                   audio_context=None, audio_checkpoint=None):
+                   audio_context=None, audio_checkpoint=None, activity_context=None):
     allowed = {row['id'] for row in chunk}
     data = {'transcript': [{key:row[key] for key in ('id','text','start','end') if key in row} for row in chunk],
             'editing_examples': examples}
+    if activity_context:
+        data['measured_activity_leads']=activity_context
+        instruction+='''\nmeasured_activity_leads are source times where picture change (mean grey difference of
+consecutive frames, 4 per second) or loudness rose far above the surrounding minute, measured over the
+whole source, not dialogue. A lead says that something changed, never what happened or why. Use leads only
+to notice that a line may react to, or announce, a change near its time. A loudness lead during speech is
+often the speaker's own voice. A lead with screen (to_black, from_black, through_black, black, or the same
+with white) passed into, out of or through an almost entirely black or white picture: often a loading
+screen, a fade or a blink, not content. Leads cannot authorize transcript IDs, event boundaries or cuts.'''
     if visual_context:
         data['sampled_visual_context']=visual_context
         instruction+='''\nSampled visual context contains observations at explicit source times, not spoken dialogue.
@@ -3351,8 +3381,7 @@ def discover_visual_candidates(model, frames, *, input_characters=12000, checkpo
         nearest=min((pos for pos in (position-1,position) if 0<=pos<len(frame_times)),
                     key=lambda pos:abs(frame_times[pos]-peak))
         batch_activity[frame_locations[nearest][1]].append(
-            {key:lead[key] for key in ('start_sec','end_sec','peak_sec','kind','z','value','baseline','unit','also',
-                                       'screen') if key in lead})
+            activity_lead_view(lead))
     cache_signature=signature_for(audio_fingerprints)
     if any(batch_activity):
         cache_signature=hashlib.sha256(json.dumps([cache_signature,'measured-activity-v1',batch_activity],
@@ -5294,6 +5323,12 @@ The later global planner decides the full video's topic and structure.'''
                     for chunk in chunks]
     chunk_audio = [sampled_audio_context(audio_observations, start, end)
                    for start,end in chunk_bounds]
+    chunk_activity = [dialogue_activity_context(data.get('activity_leads'), start, end)
+                      for start,end in chunk_bounds]
+    # Measured leads change only the windows they are near; other completed windows stay cached.
+    activity_fingerprints = [hashlib.sha256(json.dumps(['dialogue-activity-v1',value],sort_keys=True,
+                             ensure_ascii=False,allow_nan=False).encode()).hexdigest() if value else None
+                             for value in chunk_activity]
     missed_context = [any(chunk[-1]['end'] <= w['start_sec'] < end
                           and w['end_sec'] > start for w in understanding)
                       for chunk,(start,end) in zip(chunks,chunk_bounds)]
@@ -5312,9 +5347,11 @@ The later global planner decides the full video's topic and structure.'''
     signature = audio_signature(base_signature,audio_fingerprints)
     saved = {'signature': signature, 'base_signature':base_signature,
              'audio_fingerprints':audio_fingerprints, 'chunks': []}
+    previous_activity = None
     if text_identity and checkpoint.is_file():
         try:
             cached = json.loads(checkpoint.read_text(encoding='utf-8'))
+            previous_activity = cached.get('activity_fingerprints')
             if cached.get('signature') == signature and isinstance(cached.get('chunks'), list):
                 saved = cached
             elif (cached.get('base_signature')==base_signature
@@ -5331,8 +5368,16 @@ The later global planner decides the full video's topic and structure.'''
                 old_overlap = cached.get('signature') == old_signature and old_signature != base_signature
                 saved['chunks'] = [None if (chunk_audio[index] or (old_overlap and missed_context[index])) else result
                                    for index,result in enumerate(cached['chunks'][:len(chunks)])]
-        except (ValueError, OSError):
+        except (ValueError, OSError, AttributeError):
             pass
+    if not (isinstance(previous_activity, list)
+            and all(value is None or isinstance(value, str) for value in previous_activity)):
+        # Checkpoints from before measured leads reached dialogue discovery had none.
+        previous_activity = []
+    saved['chunks'] = [result if (previous_activity[index] if index < len(previous_activity) else None)
+                       == activity_fingerprints[index] else None
+                       for index, result in enumerate(saved['chunks'][:len(chunks)])]
+    saved['activity_fingerprints'] = activity_fingerprints
     proposed = []
     if data.get('reuse_discovered_events'):
         derived_candidates = {cid for episode in data.get('episodes', [])
@@ -5366,7 +5411,8 @@ The later global planner decides the full video's topic and structure.'''
                           if chunk_start<=frame['source_time_sec']<chunk_end],
                       **({'audio_context':chunk_audio[i],
                           'audio_checkpoint':text_checkpoint(f'audio-discovery-{i}')}
-                         if chunk_audio[i] else {})))
+                         if chunk_audio[i] else {}),
+                      **({'activity_context':chunk_activity[i]} if chunk_activity[i] else {})))
         allowed = {r['id'] for r in chunk}
         for story in result['stories']:
             for span in story['ranges']:
