@@ -64,6 +64,10 @@ def align_for_subtitles(cuts, transcript, source, configuration, directory, runn
     return validated
 
 
+# Ways a subtitle event can come on screen (AssStyle.animation).
+ANIMATIONS = ('none', 'pop', 'slide_up', 'slide_down', 'rotate', 'shake', 'typing')
+
+
 @dataclass(frozen=True)
 class AssStyle:
     font_name: str
@@ -91,6 +95,13 @@ class AssStyle:
     box: bool = False
     # Typing entrance: letters appear one by one at this many per second (animation 'typing').
     typing_cps: float = 0
+    # Rotate entrance: starts turned by this many degrees (ASS \\frz: positive is anticlockwise) and
+    # turns back to level (animation 'rotate').
+    rotate_degrees: float = 0
+    # Shake entrance: moves left and right by up to this many pixels, this many times a second, and
+    # settles (animation 'shake').
+    shake_px: float = 0
+    shake_hz: float = 0
 
     @classmethod
     def from_dict(cls, value: dict) -> "AssStyle":
@@ -123,8 +134,8 @@ class AssStyle:
                 if dimension in value and coordinate > float(value[dimension]):
                     raise SubtitleError('자막 위치가 기준 화면 범위를 벗어났습니다.')
         animation = value.get('animation', 'none')
-        if animation not in ('none', 'pop', 'slide_up', 'typing'):
-            raise SubtitleError('자막 등장 효과는 없음·팝·아래에서 올라오기·타자 중에서 선택하세요.')
+        if animation not in ANIMATIONS:
+            raise SubtitleError('자막 등장 효과는 없음·팝·아래에서 올라오기·위에서 내려오기·회전·흔들림·타자 중에서 선택하세요.')
         typing_cps = value.get('typing_cps', 0)
         if type(typing_cps) not in (int, float) or not math.isfinite(typing_cps) or not 0 <= typing_cps <= 60:
             raise SubtitleError('타자 효과의 초당 글자 수는 0~60 사이여야 합니다.')
@@ -137,17 +148,28 @@ class AssStyle:
                 or not math.isfinite(scale_from) or not 1 <= scale_from <= 400
                 or type(slide) not in (int, float) or not math.isfinite(slide) or slide < 0):
             raise SubtitleError('자막 등장 효과의 시간·크기·이동 거리가 올바르지 않습니다.')
-        if animation in ('pop', 'slide_up') and animation_ms == 0:
+        if animation not in ('none', 'typing') and animation_ms == 0:
             raise SubtitleError('자막 등장 효과에는 0보다 긴 시간이 필요합니다.')
-        if animation == 'slide_up' and (position[0] is None or slide <= 0):
-            raise SubtitleError('아래에서 올라오는 자막에는 자막 위치와 이동 거리가 필요합니다.')
+        if animation in ('slide_up', 'slide_down') and (position[0] is None or slide <= 0):
+            raise SubtitleError('올라오거나 내려오는 자막에는 자막 위치와 이동 거리가 필요합니다.')
+        rotate = value.get('rotate_degrees', 0)
+        shake, shake_hz = value.get('shake_px', 0), value.get('shake_hz', 0)
+        if (type(rotate) not in (int, float) or not math.isfinite(rotate) or not -180 <= rotate <= 180
+                or type(shake) not in (int, float) or not math.isfinite(shake) or shake < 0
+                or type(shake_hz) not in (int, float) or not math.isfinite(shake_hz) or not 0 <= shake_hz <= 30):
+            raise SubtitleError('자막 회전 각도(-180~180도) 또는 흔들림 폭·빠르기(초당 0~30번)가 올바르지 않습니다.')
+        if animation == 'rotate' and (position[0] is None or not rotate):
+            raise SubtitleError('회전하며 나오는 자막에는 자막 위치와 0이 아닌 시작 각도가 필요합니다.')
+        if animation == 'shake' and (position[0] is None or shake <= 0 or shake_hz <= 0):
+            raise SubtitleError('흔들리며 나오는 자막에는 자막 위치와 흔들림 폭·빠르기가 필요합니다.')
         if type(value.get('box', False)) is not bool:
             raise SubtitleError('자막 상자 사용 여부가 올바르지 않습니다.')
         return cls(font,size,str(value['primary_color']),str(value['outline_color']),margin,
                    alignment,left,right,outline,shadow,bool(value.get('bold',False)),fade_in,fade_out,*position,
                    max_phrase_characters=phrase_limit, animation=animation, animation_ms=animation_ms,
                    pop_scale_percent=float(scale_from), slide_px=float(slide), box=bool(value.get('box', False)),
-                   typing_cps=float(typing_cps))
+                   typing_cps=float(typing_cps), rotate_degrees=float(rotate), shake_px=float(shake),
+                   shake_hz=float(shake_hz))
 
 
 def _centiseconds(seconds: float, *, start: bool = False) -> int:
@@ -282,6 +304,8 @@ def scale_subtitle_style(style, width, height):
             result[key] = float(result[key]) * y
     if 'slide_px' in result:
         result['slide_px'] = float(result['slide_px']) * y
+    if 'shake_px' in result:
+        result['shake_px'] = float(result['shake_px']) * x
     result.update(reference_width=width, reference_height=height)
     return result
 
@@ -388,13 +412,70 @@ def _entrance_tags(style, length_ms):
     if style.animation == 'pop':
         tags += (r'{\fscx' + f'{style.pop_scale_percent:.4g}' + r'\fscy' + f'{style.pop_scale_percent:.4g}'
                  + r'\t(0,' + f'{style.animation_ms}' + r',\fscx100\fscy100)}')
-    elif style.animation == 'slide_up':
-        tags += (r'{\move(' + f'{style.position_x:g},{style.position_y + style.slide_px:.4g},{style.position_x:g},'
+    elif style.animation in ('slide_up', 'slide_down'):
+        below = style.slide_px if style.animation == 'slide_up' else -style.slide_px
+        tags += (r'{\move(' + f'{style.position_x:g},{style.position_y + below:.4g},{style.position_x:g},'
                  f'{style.position_y:g},0,{style.animation_ms}' + ')}')
         moved = True
+    elif style.animation == 'rotate':
+        tags += _rotate_tags(style, style.rotate_degrees, style.animation_ms)
     if style.position_x is not None and not moved:
         tags += r'{\pos(' + f'{style.position_x:g},{style.position_y:g}' + ')}'
     return tags
+
+
+def _rotate_tags(style, angle, remaining_ms):
+    """Turn the event from ``angle`` degrees back to level over ``remaining_ms``, about the middle of
+    its text (the anchor point of a bottom-aligned line is the bottom of its letters)."""
+    row = (style.alignment - 1) // 3          # 0 bottom, 1 middle, 2 top
+    centre_y = style.position_y + (-0.5, 0, 0.5)[row] * style.font_size
+    return (r'{\org(' + f'{style.position_x:g},{centre_y:.4g}' + r')\frz' + f'{angle:.4g}'
+            + r'\t(0,' + f'{remaining_ms}' + r',\frz0)}')
+
+
+def shake_offset(style, at_ms):
+    """Sideways offset of a shaking entrance ``at_ms`` after it starts: a zigzag between the turning
+    points every half swing, from ``shake_px`` to one side down to none at ``animation_ms``."""
+    if at_ms >= style.animation_ms:
+        return 0.0
+    half = 500.0 / style.shake_hz
+    turn = int(at_ms // half)
+
+    def point(index):
+        moment = min(style.animation_ms, index * half)
+        size = style.shake_px * (1 - moment / style.animation_ms)
+        return moment, size * (1 if index % 2 == 0 else -1)
+    (t0, x0), (t1, x1) = point(turn), point(turn + 1)
+    return x0 + (x1 - x0) * ((at_ms - t0) / (t1 - t0) if t1 > t0 else 1.0)
+
+
+def shake_pieces(style, elapsed_ms, length_ticks):
+    """A shaking entrance cut into ASS events, each moving in a straight line between two turning
+    points (one ``\\move`` per event): [(first tick, last tick, override tags)] relative to the event's
+    own start, ``elapsed_ms`` into the shake. After the shake the text holds its place."""
+    half = 500.0 / style.shake_hz
+    marks, index = set(), 0
+    while index * half < style.animation_ms:
+        marks.add(index * half)
+        index += 1
+    marks.add(float(style.animation_ms))
+    ticks = sorted({0, length_ticks} | {round((moment - elapsed_ms) / 10) for moment in marks
+                                        if 0 < round((moment - elapsed_ms) / 10) < length_ticks})
+    pieces = []
+    for first, last in zip(ticks, ticks[1:]):
+        start_ms, end_ms = elapsed_ms + first * 10, elapsed_ms + last * 10
+        if start_ms >= style.animation_ms:
+            tags = r'{\pos(' + f'{style.position_x:g},{style.position_y:g}' + ')}'
+        else:
+            x0 = style.position_x + shake_offset(style, start_ms)
+            x1 = style.position_x + shake_offset(style, min(end_ms, style.animation_ms))
+            duration = round(min(end_ms, style.animation_ms) - start_ms)
+            tags = (r'{\move(' + f'{x0:.4g},{style.position_y:g},{x1:.4g},{style.position_y:g},0,{duration}' + ')}')
+        if pieces and pieces[-1][2] == tags and tags.startswith(r'{\pos'):
+            pieces[-1] = (pieces[-1][0], last, tags)
+        else:
+            pieces.append((first, last, tags))
+    return pieces
 
 
 TYPING_SHARE = 0.7   # a typed event shows its whole text by this share of its time on screen
@@ -730,6 +811,17 @@ def write_ass_subtitles(
             continue
         serialized_start, serialized_end = _time(start_tick / 100), _time(end_tick / 100)
         speaker = str(cue.get("speaker_tag", "UNKNOWN")).strip() or "UNKNOWN"
+        if cue_style.animation == 'shake':
+            elapsed = round((start_tick / 100 - phrase_bounds[cue_index][0]) * 1000)
+            if elapsed < cue_style.animation_ms:
+                # A shake is a run of straight moves, one ASS event each (one \move per event).
+                for first, last, tags in shake_pieces(cue_style, elapsed, end_tick - start_tick):
+                    fade = (_phrase_fade((start_tick + first) / 100, (start_tick + last) / 100,
+                                         *phrase_bounds[cue_index], cue_style.fade_in_ms, cue_style.fade_out_ms)
+                            if cue_style.fade_in_ms or cue_style.fade_out_ms else '')
+                    dialogue.append(f"Dialogue: 0,{_time((start_tick + first) / 100)},{_time((start_tick + last) / 100)},"
+                                    f"{style_name},{speaker},0,0,0,,{tags}{fade}{text}")
+                continue
         if cue_style.fade_in_ms or cue_style.fade_out_ms:
             text=_phrase_fade(start_tick/100,end_tick/100,*phrase_bounds[cue_index],
                              cue_style.fade_in_ms,cue_style.fade_out_ms) + text
@@ -751,8 +843,11 @@ def write_ass_subtitles(
                     scale = cue_style.pop_scale_percent + (100 - cue_style.pop_scale_percent) * progress
                     text = (r'{\fscx' + f'{scale:.4g}' + r'\fscy' + f'{scale:.4g}' + r'\t(0,' + f'{remaining}'
                             + r',\fscx100\fscy100)}' + text)
-                else:
-                    y0 = cue_style.position_y + cue_style.slide_px * (1 - progress)
+                elif cue_style.animation == 'rotate':
+                    text = _rotate_tags(cue_style, cue_style.rotate_degrees * (1 - progress), remaining) + text
+                elif cue_style.animation in ('slide_up', 'slide_down'):
+                    below = cue_style.slide_px if cue_style.animation == 'slide_up' else -cue_style.slide_px
+                    y0 = cue_style.position_y + below * (1 - progress)
                     text = (r'{\move(' + f'{cue_style.position_x:g},{y0:.4g},{cue_style.position_x:g},'
                             f'{cue_style.position_y:g},0,{remaining}' + ')}' + text)
                     moved = True
@@ -768,6 +863,14 @@ def write_ass_subtitles(
             end_tick = min(_centiseconds(float(cue['end_sec'])), _centiseconds(float(duration_sec)))
             text = ' '.join(str(cue.get('text') or '').split()).replace('{', '(').replace('}', ')')
             if end_tick <= start_tick or not text:
+                continue
+            if screen.animation == 'shake':
+                for first, last, tags in shake_pieces(screen, 0, end_tick - start_tick):
+                    fade = (_phrase_fade((start_tick + first) / 100, (start_tick + last) / 100, start_tick / 100,
+                                         end_tick / 100, screen.fade_in_ms, screen.fade_out_ms)
+                            if screen.fade_in_ms or screen.fade_out_ms else '')
+                    dialogue.append(f"Dialogue: 1,{_time((start_tick + first) / 100)},{_time((start_tick + last) / 100)},"
+                                    f"Screen,{cue.get('kind') or 'screen'},0,0,0,,{fade}{tags}{text}")
                 continue
             tags = _entrance_tags(screen, (end_tick - start_tick) * 10)
             if screen.animation == 'typing':

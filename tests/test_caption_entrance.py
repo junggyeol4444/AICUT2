@@ -158,7 +158,7 @@ class ReuseTests(unittest.TestCase):
         self.assertEqual(fade['fade_in_ms'], 400)
         for style in (pop['subtitle_style'], slide, fade):
             AssStyle.from_dict(style)
-        for kind in ('none', 'other', 'slide_down'):
+        for kind in ('none', 'other'):
             applied = rl.apply(self.style({'kind': kind, 'share': 1.0, 'measured': 5, 'duration_sec': 0.2}))['subtitle_style']
             self.assertNotIn('animation', applied)
             self.assertNotIn('fade_in_ms', applied)
@@ -170,7 +170,10 @@ class ReuseTests(unittest.TestCase):
         styled = self.style({'kind': 'pop', 'share': 0.9, 'measured': 10, 'duration_sec': 0.2, 'start_scale': 0.52}, own)
         self.assertEqual(rl.apply(styled)['subtitle_style'], own)
         self.assertTrue(any('직접 정한 자막 설정이 있어 쓰지 않음' in line and '자막 등장' in line for line in rl.describe(styled)))
-        lines = rl.describe(self.style({'kind': 'slide_down', 'share': 1.0, 'measured': 5, 'duration_sec': 0.2}))
+        lines = rl.describe(self.style({'kind': 'other', 'share': 1.0, 'measured': 5, 'duration_sec': 0.2}))
+        self.assertTrue(any('만들 수 없어' in line for line in lines))
+        # A turn whose angle was not measured cannot be made either.
+        lines = rl.describe(self.style({'kind': 'rotate', 'share': 1.0, 'measured': 5, 'duration_sec': 0.2}))
         self.assertTrue(any('만들 수 없어' in line for line in lines))
 
     def test_videos_without_a_clear_way_give_no_entrance(self):

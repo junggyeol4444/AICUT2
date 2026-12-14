@@ -893,13 +893,15 @@ def refine_caption_times(tracks, region_differences, fps, interval_sec):
 
 
 # ---------------------------------------------------------------------------
-# Caption entrance: how a caption comes on screen (pop / slide / fade / typing / none)
+# Caption entrance: how a caption comes on screen (pop / slide / turn / shake / fade / typing / none)
 # ---------------------------------------------------------------------------
 
 ENTRANCE_SCALES = tuple(round(0.3 + 0.05 * step, 2) for step in range(15))   # 0.3 ... 1.0
 ENTRANCE_BEFORE_SEC = 0.5      # frames read before the tracked start (the start can be off for fades)
 ENTRANCE_AFTER_SEC = 0.9       # ... and after it; the caption is taken as settled by then
 ENTRANCE_REACH = 2.0           # a slide is searched up to this many caption-box heights away
+ENTRANCE_ANGLES = tuple(sign * step for step in range(5, 61, 5) for sign in (1, -1))   # a turn, in degrees (then to 1 degree)
+ENTRANCE_SIDEWAYS = 1.0        # a sideways move (a shake) is searched up to this many caption-box heights
 SETTLED_SCORE = 0.8            # a frame matches the settled caption from this share of its own score
 SETTLED_ALPHA = 0.8
 FADE_START_ALPHA = 0.6         # a fade starts at most this strong
@@ -930,22 +932,62 @@ def place(template, shape, centre_x, centre_y, scale):
     return canvas
 
 
+def rotate_image(image, degrees):
+    """``image`` turned anticlockwise on screen by ``degrees`` about its centre (bilinear), on a canvas
+    just big enough to hold it."""
+    image = np.asarray(image, dtype=np.float32)
+    height, width = image.shape
+    angle = math.radians(degrees)
+    cos, sin = math.cos(angle), math.sin(angle)
+    new_height = int(math.ceil(abs(width * sin) + abs(height * cos)))
+    new_width = int(math.ceil(abs(width * cos) + abs(height * sin)))
+    ys, xs = np.mgrid[0:new_height, 0:new_width].astype(np.float32)
+    ys -= (new_height - 1) / 2
+    xs -= (new_width - 1) / 2
+    # Screen rows grow downwards: an anticlockwise turn lifts the right end.
+    source_x = xs * cos - ys * sin + (width - 1) / 2
+    source_y = xs * sin + ys * cos + (height - 1) / 2
+    padded = np.pad(image, 1)
+    x0, y0 = np.floor(source_x).astype(int), np.floor(source_y).astype(int)
+    fx, fy = source_x - x0, source_y - y0
+    inside = (x0 >= -1) & (x0 < width) & (y0 >= -1) & (y0 < height)
+    x0, y0 = np.clip(x0 + 1, 0, width), np.clip(y0 + 1, 0, height)
+    x1, y1 = np.minimum(x0 + 1, width + 1), np.minimum(y0 + 1, height + 1)
+    result = (padded[y0, x0] * (1 - fx) * (1 - fy) + padded[y0, x1] * fx * (1 - fy)
+              + padded[y1, x0] * (1 - fx) * fy + padded[y1, x1] * fx * fy)
+    return np.where(inside, result, 0).astype(np.float32)
+
+
+_TURNED = {'template': None, 'angles': {}}
+
+
+def _turned(template, degrees):
+    if _TURNED['template'] is not template:
+        _TURNED['template'], _TURNED['angles'] = template, {}
+    if degrees not in _TURNED['angles']:
+        _TURNED['angles'][degrees] = rotate_image(template, degrees)
+    return _TURNED['angles'][degrees]
+
+
 def match_entrance(edges, template, centre, reach):
     """Best placement of the settled caption's edges in one frame's edges.
 
-    Tries the caption scaled about its centre (a pop) and moved up or down (a slide). Returns
-    (score, scale, shift, alpha): the correlation, the scale, the vertical shift in pixels
-    (positive: lower than its settled place) and how strong the caption's edges are compared
-    with the settled frame (about the opacity during a fade)."""
+    Tries the caption scaled about its centre (a pop), moved up or down (a slide), moved sideways (a
+    shake) and turned about its centre (a turn). Returns (score, scale, shift, alpha, sideways, angle):
+    the correlation, the scale, the vertical shift in pixels (positive: lower than its settled place),
+    how strong the caption's edges are compared with the settled frame (about the opacity during a
+    fade), the sideways shift in pixels (positive: to the right) and the turn in degrees (positive:
+    anticlockwise on screen, as ASS \\frz)."""
     energy = float((template * template).sum()) or 1.0
-    best = [(-1.0, 1.0, 0, 0.0)]
+    best = [(-1.0, 1.0, 0, 0.0, 0, 0)]
 
-    def consider(scale, shift):
-        placed = place(template, edges.shape, centre[0], centre[1] + shift, scale)
+    def consider(scale, shift, sideways=0, angle=0):
+        source = _turned(template, angle) if angle else template
+        placed = place(source, edges.shape, centre[0] + sideways, centre[1] + shift, scale)
         score = correlation(placed, edges)
         if score > best[0][0]:
             alpha = float((placed * edges).sum()) / (float((placed * placed).sum()) or energy)
-            best[0] = (score, scale, shift, alpha)
+            best[0] = (score, scale, shift, alpha, sideways, angle)
     for scale in ENTRANCE_SCALES:
         consider(scale, 0)
     # Shifts coarse to fine: every ``step`` pixels, then every pixel around the best one.
@@ -954,12 +996,67 @@ def match_entrance(edges, template, centre, reach):
     for shift in range(-limit, limit + 1, step):
         if shift:
             consider(1.0, shift)
-    if best[0][1] == 1.0:
+    side_limit = int(reach * ENTRANCE_SIDEWAYS / ENTRANCE_REACH)
+    for sideways in _sideways_candidates(edges, template, centre, side_limit):
+        consider(1.0, 0, sideways)
+    for angle in ENTRANCE_ANGLES:
+        consider(1.0, 0, 0, angle)
+    if best[0][1] == 1.0 and best[0][2]:
         around = best[0][2]
         for shift in range(max(-limit, around - step + 1), min(limit, around + step - 1) + 1):
             if shift and shift != around:
                 consider(1.0, shift)
+    # A turn found coarsely is refined to the degree. Only then: a slight turn looks almost like the
+    # settled caption and would take frames of a pop or a fade from them.
+    around = best[0][5]
+    if around:
+        for angle in range(around - 3, around + 4):
+            if angle and angle != around:
+                consider(1.0, 0, 0, angle)
     return best[0]
+
+
+SIDEWAYS_CANDIDATES = 3        # sideways shifts tried in full, picked from the column profile
+
+
+def _sideways_candidates(edges, template, centre, limit):
+    """Sideways shifts (not 0) worth trying in full: the best ones by the caption's column profile (edge
+    energy summed down each column) against the frame's in the caption's rows, with a pixel either side.
+    Every pixel of shift is looked at this way, so thin strokes are not missed between coarse steps."""
+    height, width = template.shape
+    top, left = int(round(centre[1] - height / 2)), int(round(centre[0] - width / 2))
+    y0, y1 = max(0, top), min(edges.shape[0], top + height)
+    if y1 <= y0 or limit < 1:
+        return []
+    profile = template[y0 - top:y1 - top].sum(axis=0)
+    columns = edges[y0:y1].sum(axis=0)
+    scores = []
+    for shift in range(-limit, limit + 1):
+        if not shift:
+            continue
+        first = left + shift
+        a0, a1 = max(0, -first), min(width, columns.shape[0] - first)
+        if a1 - a0 < width // 2:
+            continue
+        scores.append((correlation(profile[a0:a1], columns[first + a0:first + a1]), shift))
+    picked = set()
+    for _, shift in sorted(scores, reverse=True)[:SIDEWAYS_CANDIDATES]:
+        picked.update(value for value in (shift - 1, shift, shift + 1) if value and abs(value) <= limit)
+    return sorted(picked)
+
+
+def _sideways(row):
+    return row[4] if len(row) > 4 else 0
+
+
+def _angle(row):
+    return row[5] if len(row) > 5 else 0
+
+
+def _level(row):
+    """In its place sideways and not turned (a frame that best matched a shake or a turn is neither a
+    pop, a slide nor a fade)."""
+    return abs(_sideways(row)) <= 1 and not _angle(row)
 
 
 def reveal_profile(edges, template, centre):
@@ -1043,17 +1140,19 @@ def _moving(row, later):
     """An entrance keeps changing the picture; a held caption or a still background does not.
     ``later`` is the frame about 1/30 s after ``row`` (at 60 fps two frames can look the same)."""
     return (abs(row[0] - later[0]) > 0.02 or abs(row[1] - later[1]) > 0.001 or row[2] != later[2]
-            or abs(row[3] - later[3]) > 0.02)
+            or abs(row[3] - later[3]) > 0.02 or _sideways(row) != _sideways(later) or _angle(row) != _angle(later))
 
 
 def classify_entrance(rows, fps, box_height, reveals=None):
-    """rows: (score, scale, shift, alpha) per frame, in time order, ending on the settled caption;
-    ``reveals``: reveal_profile per frame (optional).
+    """rows: (score, scale, shift, alpha[, sideways, angle]) per frame (match_entrance), in time order,
+    ending on the settled caption; ``reveals``: reveal_profile per frame (optional).
 
     The caption is settled from the first frame after which every frame matches it in place at full
     strength. The frames just before show how it came in: drawn from the left a little more each
     frame (typing), smaller and growing (pop), moved and coming back (slide), in place but faint and
-    strengthening (fade). Each of those frames must differ from the next one (a held previous caption
+    strengthening (fade), turned and coming back to level (rotate, ``start_degrees`` as ASS \\frz),
+    moved from side to side and settling (shake, ``shake_ratio`` of the box height and ``shake_hz``
+    full swings a second). Each of those frames must differ from the next one (a held previous caption
     or a still background does not move). One frame from nothing to settled is no effect; anything
     else is 'other'."""
     if not rows:
@@ -1071,7 +1170,7 @@ def classify_entrance(rows, fps, box_height, reveals=None):
     def settled(row):
         # Relative to the settled frames themselves: compression and a moving background lower both a little.
         return (row[0] >= SETTLED_SCORE * reference and row[1] >= 0.97 and abs(row[2]) <= 1
-                and row[3] >= SETTLED_ALPHA * strength)
+                and row[3] >= SETTLED_ALPHA * strength and abs(_sideways(row)) <= 1 and not _angle(row))
     index = len(rows) - 1
     while index > 0 and settled(rows[index - 1]):
         index -= 1
@@ -1093,24 +1192,45 @@ def classify_entrance(rows, fps, box_height, reveals=None):
     # The first frame of an entrance often matches too weakly to be counted (the caption is at its
     # smallest or faintest), so a length counts one frame more than the frames that were seen.
     # A pop grows towards full size; its last frame can already match at full size without being settled.
-    pop = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and row[1] <= after[1] + 0.1)
+    pop = run_of(lambda row, after: row[0] >= 0.15 and abs(row[2]) <= 1 and row[1] <= after[1] + 0.1 and _level(row))
     # Each run must change within itself: two frames of a held previous caption next to the new one do not.
     if len(pop) >= 2 and min(row[1] for row in pop) <= 0.85 and max(row[1] for row in pop) - min(row[1] for row in pop) >= 0.1:
         seen = float(min(row[1] for row in pop[:2]))
         return {'kind': 'pop', 'frames': len(pop), 'duration_sec': round((len(pop) + 1) / fps, 3),
                 'start_scale': round(max(ENTRANCE_SCALES[0], seen - (1 - seen) / len(pop)), 2)}
     # A slide comes back towards its place; its last frames can already be within a pixel of it.
-    slide = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) >= abs(after[2])
+    slide = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) >= abs(after[2]) and _level(row)
                    and (after[2] == 0 or row[2] == 0 or (row[2] > 0) == (after[2] > 0)))
     if len(slide) >= 2 and abs(slide[0][2]) >= 3 and abs(slide[0][2]) - abs(slide[-1][2]) >= 2:
         first = slide[0][2]
         return {'kind': 'slide_up' if first > 0 else 'slide_down', 'frames': len(slide),
                 'duration_sec': round((len(slide) + 1) / fps, 3), 'shift_ratio': round(abs(first) / box_height, 3)}
-    fade = run_of(lambda row, after: row[1] >= 0.97 and abs(row[2]) <= 1
+    fade = run_of(lambda row, after: row[1] >= 0.97 and abs(row[2]) <= 1 and _level(row)
                   and 0.05 * strength <= row[3] < SETTLED_ALPHA * strength and row[3] <= after[3] + 0.05)
     if len(fade) >= 2 and fade[0][3] <= FADE_START_ALPHA * strength and fade[-1][3] - fade[0][3] >= 0.1 * strength:
         return {'kind': 'fade', 'frames': len(fade), 'duration_sec': round((len(fade) + 1) / fps, 3),
                 'start_alpha': round(fade[0][3] / strength, 2)}
+    # A turn comes back towards level, from one side. Near level a frame's angle is uncertain by a few
+    # degrees (a turn of one or two degrees can match best as a shift of a pixel or two), so the run only
+    # has to stay on one side and come down overall.
+    turn = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) <= (1 if _angle(row) else 3)
+                  and abs(_sideways(row)) <= 1
+                  and (not _angle(after) or not _angle(row) or (_angle(row) > 0) == (_angle(after) > 0)))
+    angles = [abs(_angle(row)) for row in turn]
+    if (len(turn) >= 2 and angles[0] >= 6 and angles[0] - angles[-1] >= 3 and angles[0] >= max(angles) - 2
+            and float(np.polyfit(np.arange(len(angles) + 1), np.array(angles + [0.0]), 1)[0]) < 0):
+        return {'kind': 'rotate', 'frames': len(turn), 'duration_sec': round((len(turn) + 1) / fps, 3),
+                'start_degrees': float(_angle(turn[0]))}
+    # A shake moves the caption from side to side, in place and level, and settles.
+    shake = run_of(lambda row, after: row[0] >= 0.3 and row[1] >= 0.97 and abs(row[2]) <= 1 and not _angle(row))
+    sides = [_sideways(row) for row in shake]
+    signs = [1 if side > 0 else -1 for side in sides if abs(side) >= 2]
+    turns = sum(1 for first, second in zip(signs, signs[1:]) if first != second)
+    if len(shake) >= 3 and turns >= 2 and max(abs(side) for side in sides) >= 3:
+        span = (len(shake) + 1) / fps
+        return {'kind': 'shake', 'frames': len(shake), 'duration_sec': round(span, 3),
+                'shake_ratio': round(max(abs(side) for side in sides) / box_height, 3),
+                'shake_hz': round((turns + 1) / (2 * span), 2)}
     last = rows[index - 1]
     # Nothing like this caption just before it, or a held picture (the previous caption) that switched
     # to it in one frame.
@@ -1131,7 +1251,8 @@ def entrance_summary(entrances):
     durations = [item['duration_sec'] for item in same if item.get('duration_sec') is not None]
     if durations and kind != 'none':
         result['duration_sec'] = _percentile(durations, .5)
-    for key in ('start_scale', 'shift_ratio', 'shift_frame_ratio', 'start_alpha', 'reveal_per_sec', 'chars_per_sec'):
+    for key in ('start_scale', 'shift_ratio', 'shift_frame_ratio', 'start_alpha', 'reveal_per_sec', 'chars_per_sec',
+                'start_degrees', 'shake_ratio', 'shake_frame_ratio', 'shake_hz'):
         values = [item[key] for item in same if item.get(key) is not None]
         if values:
             result[key] = _percentile(values, .5)

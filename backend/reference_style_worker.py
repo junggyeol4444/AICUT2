@@ -261,7 +261,8 @@ def _entrance_choice(tracks, width, height, limit=None):
 
 
 def entrance_pass(request, tracks, size):
-    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / fade / typing / none).
+    """How captions came on screen: each measured caption gets ``entrance`` (pop / slide / turn / shake / fade /
+    typing / none).
 
     Reads the caption's region at the file's own frame rate from ENTRANCE_BEFORE_SEC before its
     tracked start to ENTRANCE_AFTER_SEC after it, and follows the settled caption's edges back in time
@@ -302,6 +303,9 @@ def entrance_pass(request, tracks, size):
         if entrance:
             if entrance.get('shift_ratio') is not None:
                 entrance['shift_frame_ratio'] = round(entrance['shift_ratio'] * box_height / height, 4)
+            if entrance.get('shake_ratio') is not None:
+                # A shake moves sideways: its size as a share of the frame's width.
+                entrance['shake_frame_ratio'] = round(entrance['shake_ratio'] * box_height / width, 4)
             letters = len(''.join(str(track.get('text') or '').split()))
             if entrance['kind'] == 'typing' and letters:
                 # Typing speed in letters per second: the read text's letters times the drawn share per second.

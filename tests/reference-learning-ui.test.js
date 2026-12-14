@@ -228,3 +228,18 @@ test('screen captions say when only titled names could be checked', async () => 
   assert.doesNotMatch(screenCaptionPlanHtml({screen_captions: [item], screen_captions_name_check: 'proper_nouns'}),
     /kiwipiepy/);
 });
+
+test('turned and shaking entrances are named with their size and can be chosen in the style editor', async () => {
+  const { entranceText } = await import('../src/reference-learning.js');
+  assert.match(entranceText({kind: 'rotate', measured: 4, share: 1, duration_sec: 0.3, start_degrees: -25, kinds: {rotate: 4}}),
+    /등장: 기울어진 채 나와 바로 서며\(회전\) \(0\.3초, 시작 각도 25도\)/);
+  assert.match(entranceText({kind: 'shake', measured: 4, share: 1, duration_sec: 0.5, shake_frame_ratio: 0.0104, shake_hz: 6,
+    kinds: {shake: 4}}), /등장: 좌우로 흔들리다 멈추며\(흔들림\) \(0\.5초, 폭 화면 너비의 1%, 초당 6번\)/);
+  const { styleEditorHtml } = await import('../src/style-library.js');
+  const html = styleEditorHtml({style_id: 's', name: 'n', category: 'c',
+    subtitle_style: {animation: 'shake', shake_px: 20, shake_hz: 6, rotate_degrees: 0}}, {}, value => String(value));
+  assert.match(html, /<option value="shake" selected>좌우로 흔들리다 멈추기/);
+  assert.match(html, /<option value="slide_down" >위에서 내려오기/);
+  assert.match(html, /흔들림 폭\(px\)<input type="number" step="any" data-editor-subtitle="shake_px" value="20">/);
+  assert.match(html, /회전 시작 각도\(도, \+는 시계 반대 방향\)<input/);
+});

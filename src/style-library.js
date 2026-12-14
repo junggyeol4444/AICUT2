@@ -1,8 +1,11 @@
 import { soundEffectsHtml, soundEffectsPayload } from './sound-effects.js';
 import { pictureEffectsHtml, pictureEffectsPayload } from './picture-effects.js';
 const animations = [['none','없음'],['pop','작게 시작해 커지기'],['slide_up','아래에서 올라오기 (위치 지정 필요)'],
+  ['slide_down','위에서 내려오기 (위치 지정 필요)'],['rotate','기울어진 채 나와 바로 서기(회전, 위치·시작 각도 필요)'],
+  ['shake','좌우로 흔들리다 멈추기(흔들림, 위치·폭·빠르기 필요)'],
   ['typing','한 글자씩 나타나기(타자, 초당 글자 수 필요)']];
-const animationNumbers = {animation_ms:'등장 효과 시간(ms)',pop_scale_percent:'시작 크기(%)',slide_px:'올라오는 거리(px)',
+const animationNumbers = {animation_ms:'등장 효과 시간(ms)',pop_scale_percent:'시작 크기(%)',slide_px:'올라오거나 내려오는 거리(px)',
+  rotate_degrees:'회전 시작 각도(도, +는 시계 반대 방향)',shake_px:'흔들림 폭(px)',shake_hz:'흔들림 빠르기(초당 번)',
   typing_cps:'타자 속도(초당 글자 수)'};
 const subtitleNumbers = {
   max_phrase_characters:'자막 한 묶음의 최대 글자 수 (단어 중간은 나누지 않음)',
@@ -76,7 +79,7 @@ export function styleEditorPayload(panel) {
     }
     const animation=one('[data-editor-subtitle-animation]')?.value;
     if(animation&&animation!=='none')subtitle_style.animation=animation;
-    else for(const key of ['animation','animation_ms','pop_scale_percent','slide_px','typing_cps'])delete subtitle_style[key];
+    else for(const key of ['animation','animation_ms','pop_scale_percent','slide_px','rotate_degrees','shake_px','shake_hz','typing_cps'])delete subtitle_style[key];
     if(subtitle_style.animation_ms!==undefined)subtitle_style.animation_ms=Math.round(subtitle_style.animation_ms);
   }
   const render_settings=Object.fromEntries(all('[data-editor-effect]').filter(e=>e.value!=='').map(e=>[e.dataset.editorEffect,Number(e.value)]));
