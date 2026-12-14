@@ -13,3 +13,6 @@ test-results.txt
 package-results.txt
 package-smoke*.txt
 settings.json
+
+# The app put together from exe/AICUT.exe.001-006 by exe/START_AICUT.bat (over GitHub's 100MB limit)
+exe/AICUT.exe
