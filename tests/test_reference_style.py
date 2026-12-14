@@ -225,6 +225,33 @@ class SoundSplicedJumpTests(unittest.TestCase):
         self.assertEqual(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps, taken_sec=[3.1])[0], [])
         self.assertEqual(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps, effects_sec=[3.05])[0], [])
 
+    def crossfaded(self, cut, removed, fade_sec, seed, seconds=8):
+        """Sound with ``removed`` frames cut out after frame ``cut`` and the two sides joined by a
+        constant-power crossfade of ``fade_sec`` centred on the frame boundary."""
+        total = seconds * self.fps + removed
+        source = voiced_sound(total / self.fps + 1, seed)
+        edge = lambda index: int(round(index * rs.SOUND_RATE / self.fps))
+        start, stop, half = edge(cut), edge(cut + removed), int(fade_sec * rs.SOUND_RATE / 2)
+        ramp = np.sin(np.linspace(0, np.pi / 2, 2 * half)).astype(np.float32)
+        before = source[:start + half].copy()
+        before[-2 * half:] *= ramp[::-1]
+        after = source[stop - half:edge(total)].copy()
+        after[:2 * half] *= ramp
+        return np.concatenate([before[:-2 * half], before[-2 * half:] + after[:2 * half], after[2 * half:]])
+
+    def test_a_crossfaded_sound_join_is_found(self):
+        frames, _ = self.footage([90])
+        sound = self.crossfaded(90, 24, 0.04, seed=1)
+        _, jumps, _ = self.measure(frames, sound)
+        self.assertEqual([jump['time_sec'] for jump in jumps], [3.0])
+        self.assertGreaterEqual(jumps[0]['sound_crossfade'], rs.SPLICE_FADE_RATIO)
+        # The instant-splice tests alone miss this join.
+        with patch.object(rs, 'SPLICE_FADE_RATIO', float('inf')):
+            self.assertEqual(self.measure(frames, sound)[1], [])
+        # The same voice running on unbroken at that moment is not a cut.
+        unbroken = voiced_sound(len(sound) / rs.SOUND_RATE + 1, 1)[:len(sound)]
+        self.assertEqual(self.measure(frames, unbroken)[1], [])
+
     def test_the_sound_delay_is_found_from_all_changes(self):
         frames, sound = self.footage([60, 120, 180, 240, 300], seconds=12, delay_sec=0.02)
         _, jumps, note = self.measure(frames, sound)

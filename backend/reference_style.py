@@ -365,6 +365,11 @@ SPLICE_KEYFRAME_OVER = 1.5     # ... and this many times the usual change at thi
 SPLICE_QUIETEST_DB = -45.0     # sound quieter than this around the boundary cannot show a splice
 SPLICE_OFFSET_SEC = 0.06       # the file's sound delay is looked for within this much either way
 SPLICE_MIN_FOR_OFFSET = 4      # fewer weak picture changes than this: the delay is taken as zero
+# Sound joined with a short crossfade (C25) has no instant splice: the old sound fades out while the new one
+# fades in. Comparing the sound just before the fade with the sound just after it (windows this far apart)
+# still shows the change, measured against the usual change over the same gap 5-30 ms beyond the fade.
+SPLICE_FADE_GAPS_SEC = (0.02, 0.03, 0.04)
+SPLICE_FADE_RATIO = 2.5        # chosen on synthetic speech with 5-50 ms constant-power crossfades (2026-12-14)
 
 
 def weak_picture_changes(cell_differences, used_cells, fps, *, skip_frames=()):
@@ -437,6 +442,32 @@ def splice_profile(samples, rate, time_sec, reach_sec):
     return offsets, np.array(ratios), np.array(clicks)
 
 
+def crossfade_change(samples, rate, time_sec, reach_sec):
+    """Largest change between the sound before and after a crossfade centred within ``reach_sec`` of
+    ``time_sec`` (each gap in ``SPLICE_FADE_GAPS_SEC``), over the usual change across the same gap
+    5-30 ms beyond the fade. None near the ends of the sound."""
+    samples = np.asarray(samples, dtype=np.float32)
+    step = max(1, int(round(rate / 1000)))
+    centre = int(round(time_sec * rate))
+    best = 0.0
+    for gap_sec in SPLICE_FADE_GAPS_SEC:
+        half = int(round(gap_sec * rate / 2))
+        low = int(round(gap_sec * 500)) + 5                      # in 1 ms steps
+        high = int(round(gap_sec * 500)) + 30
+        reach = int(round(reach_sec * rate / step)) + int(round(gap_sec * 500))
+        first = centre - (reach + high) * step
+        last = centre + (reach + high) * step
+        if first - half - SPLICE_WINDOW < 0 or last + half + SPLICE_WINDOW > len(samples):
+            return None
+        points = np.arange(first, last + 1, step)
+        spectra = _log_spectra(samples, np.concatenate([points - half - SPLICE_WINDOW, points + half]))
+        change = np.abs(spectra[:len(points)] - spectra[len(points):]).mean(axis=1)
+        for index in range(high, len(points) - high):
+            around = np.concatenate([change[index - high:index - low + 1], change[index + low:index + high + 1]])
+            best = max(best, float(change[index] / max(float(np.median(around)), 1e-6)))
+    return best
+
+
 def sound_level_db(samples, rate, time_sec, half_sec=0.02):
     samples = np.asarray(samples, dtype=np.float32)
     centre = int(round(time_sec * rate))
@@ -506,13 +537,17 @@ def sound_spliced_jumps(weak, samples, rate, fps, *, keyframes=(), taken_sec=(),
         at_key = any(abs(frame - key) <= 1 for key in keys)
         if at_key and ratio < key_need:
             continue
+        faded = None
         if spectral < SPLICE_RATIO and click < SPLICE_CLICK:
-            continue
+            faded = crossfade_change(samples, rate, time_sec + delay, 0.001)
+            if faded is None or faded < SPLICE_FADE_RATIO:
+                continue
         if jumps and frame - jumps[-1]['frame'] <= gap * fps:
             continue
         jumps.append({'frame': frame, 'time_sec': round(time_sec, 3), 'kind': 'jump', 'basis': 'sound_splice',
                       'picture_ratio': ratio, 'cells': cells, 'sound_change': round(spectral, 2),
-                      'sound_jump': round(click, 2), 'at_keyframe': at_key})
+                      'sound_jump': round(click, 2), 'at_keyframe': at_key,
+                      **({'sound_crossfade': round(faded, 2)} if faded is not None else {})})
     return jumps, {'sound_delay_sec': delay, 'delay_check': delay_note, 'weak_changes': len(candidates),
                    'keyframe_picture_needed': round(key_need, 2)}
 
