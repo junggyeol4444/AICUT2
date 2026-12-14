@@ -326,11 +326,195 @@ class CutDetector:
         for cut in cuts + flashes:
             cut.pop('_before', None)
             cut.pop('_after', None)
+        gap = FLASH_GAP_SEC * self.fps
+        taken = [cut['frame'] for cut in cuts] + [round(flash['time_sec'] * self.fps) for flash in flashes]
+        near = {frame + shift for frame in taken for shift in range(-int(math.ceil(gap)), int(math.ceil(gap)) + 1)}
+        weak = weak_picture_changes(self.cell_differences, [cell[5] for cell in self._cells or ()], self.fps,
+                                    skip_frames=near)
         fades = luma_fades(self.luma, self.fps, cuts)
         gradual = fades + [item for item in gradual_transitions(self.thumbnails, self.luma, self.fps, cuts)
                            if not any(fade['start_sec'] - 0.3 <= item['time_sec'] <= fade['end_sec'] + 0.3 for fade in fades)]
         return {'cuts': cuts, 'flashes': flashes, 'gradual': sorted(gradual, key=lambda item: item['time_sec']),
-                'frames': self.index + 1, 'fps': self.fps}
+                'frames': self.index + 1, 'fps': self.fps, 'weak_changes': weak}
+
+
+# ---------------------------------------------------------------------------
+# Jump cuts that barely show in the picture, confirmed by the sound (C18)
+# ---------------------------------------------------------------------------
+# A jump cut on a still camera where the person hardly moved changes the picture too little for the
+# grid-cell test above. Two weak signs together still mark it: a one-frame change in part of the picture
+# that is small but clearly above that part's own motion around it, and, at the same instant, a splice in
+# the sound (the sound just before and just after differ much more than sound 10 ms apart usually does, or
+# the waveform jumps). Editors cut picture and sound together at a frame boundary, so the splice is looked
+# for at that boundary, shifted by the file's own sound delay, which is estimated from all the weak picture
+# changes at once. Periodic encoder keyframes also make one-frame picture changes (the noise pattern is
+# redrawn), so at a keyframe the picture change must be clearly larger. Thresholds were chosen on synthetic
+# speech and a rendered figure with cuts made at frame boundaries (2026-12-14, see the audit document),
+# not on real broadcasts.
+WEAK_WINDOW_SEC = 0.5          # the motion level a frame is compared with: frames this far before and after
+WEAK_RATIO = 2.2               # a cell changing this many times its own motion level and its neighbours
+WEAK_FLOOR = 0.3               # motion levels below this count as this (sensor noise in a still picture)
+WEAK_MIN_DIFFERENCE = 0.8      # ... and at least this mean absolute difference (0-255) inside the cell
+SPLICE_WINDOW = 256            # 16 ms of 16 kHz sound on each side of a frame boundary
+SPLICE_RATIO = 1.8             # spectral change across the boundary over the usual change 5-30 ms around it
+SPLICE_CLICK = 2.5             # ... or the waveform's jump (second difference) over the usual jumps around it
+SPLICE_KEYFRAME_PICTURE = 4.0  # at an encoder keyframe the picture change must be this many times the cell's
+                               # own motion (keyframe redraws reached 3.4 on the test footage, cuts mostly 4.2-10)
+SPLICE_KEYFRAME_OVER = 1.5     # ... and this many times the usual change at this file's keyframes (stronger
+                               # compression redraws more: up to 4.1 on more compressed test footage)
+SPLICE_QUIETEST_DB = -45.0     # sound quieter than this around the boundary cannot show a splice
+SPLICE_OFFSET_SEC = 0.06       # the file's sound delay is looked for within this much either way
+SPLICE_MIN_FOR_OFFSET = 4      # fewer weak picture changes than this: the delay is taken as zero
+
+
+def weak_picture_changes(cell_differences, used_cells, fps, *, skip_frames=()):
+    """One-frame changes inside grid cells too small for the cut tests, as (frame, ratio, cells).
+
+    ``cell_differences`` holds per frame the mean absolute difference of each grid cell from the frame
+    before (``CutDetector.cell_differences``); ``used_cells`` marks cells outside caption areas."""
+    cells = np.asarray(cell_differences, dtype=np.float32)
+    used = np.asarray(used_cells, dtype=bool)
+    if cells.ndim != 2 or len(cells) < 5 or not used.any():
+        return []
+    reach = max(2, int(round(WEAK_WINDOW_SEC * fps)))
+    skip = set(int(frame) for frame in skip_frames)
+    found = []
+    padded = np.pad(cells, ((reach, reach), (0, 0)), mode='edge')
+    for start in range(1, len(cells) - 1, 4096):
+        stop = min(len(cells) - 1, start + 4096)
+        # Frames reach before and after, without the frame itself and its direct neighbours.
+        windows = np.lib.stride_tricks.sliding_window_view(padded[start:stop + 2 * reach], 2 * reach + 1, axis=0)
+        mask = np.ones(2 * reach + 1, dtype=bool)
+        mask[reach - 1:reach + 2] = False
+        level = np.median(windows[:, :, mask], axis=2)
+        current = cells[start:stop]
+        neighbours = np.maximum(cells[start - 1:stop - 1], cells[start + 1:stop + 1])
+        ratio = np.minimum(current / np.maximum(level, WEAK_FLOOR), current / np.maximum(neighbours, WEAK_FLOOR))
+        ratio[:, ~used] = 0
+        ratio[current < WEAK_MIN_DIFFERENCE] = 0
+        best = ratio.max(axis=1)
+        for offset in np.flatnonzero(best >= WEAK_RATIO):
+            frame = start + int(offset)
+            if frame in skip:
+                continue
+            found.append((frame, round(float(best[offset]), 2), [int(cell) for cell in np.flatnonzero(ratio[offset] >= WEAK_RATIO)]))
+    return found
+
+
+def _log_spectra(samples, starts):
+    window = np.hanning(SPLICE_WINDOW).astype(np.float32)
+    frames = np.stack([samples[start:start + SPLICE_WINDOW] for start in starts]).astype(np.float32)
+    return np.log(np.abs(np.fft.rfft(frames * window, axis=1)) + 1e-4)
+
+
+def splice_profile(samples, rate, time_sec, reach_sec):
+    """Spectral change across each 1 ms step within ``reach_sec`` of ``time_sec``, over the usual change
+    5-30 ms around that step; and the waveform's jump at each step over the usual jumps around it.
+
+    Returns (offsets in seconds, spectral ratios, click ratios), or None near the ends of the sound."""
+    samples = np.asarray(samples, dtype=np.float32)
+    step = max(1, int(round(rate / 1000)))
+    reach = int(round(reach_sec * rate / step))
+    margin = int(round(0.03 * rate / step))
+    centre = int(round(time_sec * rate))
+    first = centre - (reach + margin) * step
+    last = centre + (reach + margin) * step
+    if first - SPLICE_WINDOW < 0 or last + SPLICE_WINDOW + 2 > len(samples):
+        return None
+    points = np.arange(first, last + 1, step)
+    spectra = _log_spectra(samples, np.concatenate([points - SPLICE_WINDOW, points]))
+    change = np.abs(spectra[:len(points)] - spectra[len(points):]).mean(axis=1)
+    jump = np.abs(samples[2:] - 2 * samples[1:-1] + samples[:-2])
+    peaks = np.array([float(jump[max(0, point - step - 1):point + step].max()) for point in points])
+    low, high = int(round(0.005 * rate / step)), margin
+    ratios, clicks = [], []
+    for index in range(margin, len(points) - margin):
+        around = np.concatenate([change[index - high:index - low + 1], change[index + low:index + high + 1]])
+        ratios.append(float(change[index] / max(float(np.median(around)), 1e-6)))
+        usual = np.concatenate([peaks[index - high:index - low + 1], peaks[index + low:index + high + 1]])
+        clicks.append(float(peaks[index] / max(float(np.median(usual)), 1e-6)))
+    offsets = (points[margin:len(points) - margin] - centre) / rate
+    return offsets, np.array(ratios), np.array(clicks)
+
+
+def sound_level_db(samples, rate, time_sec, half_sec=0.02):
+    samples = np.asarray(samples, dtype=np.float32)
+    centre = int(round(time_sec * rate))
+    part = samples[max(0, centre - int(half_sec * rate)):centre + int(half_sec * rate)]
+    return float(20 * np.log10(np.sqrt(np.mean(part.astype(np.float64) ** 2)) + 1e-9)) if len(part) else -120.0
+
+
+def sound_delay(samples, rate, times):
+    """The file's sound delay (seconds) against the picture: the shift at which the weak picture changes
+    line up with splices in the sound most often. Zero when there are too few changes or no shift stands out."""
+    if len(times) < SPLICE_MIN_FOR_OFFSET:
+        return 0.0, None
+    rows, jumps, offsets = [], [], None
+    for time_sec in times:
+        profile = splice_profile(samples, rate, time_sec, SPLICE_OFFSET_SEC)
+        if profile is None:
+            continue
+        offsets, ratios, clicks = profile
+        rows.append(ratios)
+        jumps.append(clicks)
+    if len(rows) < SPLICE_MIN_FOR_OFFSET:
+        return 0.0, None
+    # Within a millisecond either way, as the splice may land a sample or two off the boundary. The spectral
+    # change stays high while either 16 ms window still holds the splice, so it marks a span; the waveform
+    # jump is sharp and, where there is one, picks the millisecond inside that span.
+    def spread(hits):
+        return np.maximum.reduce([np.roll(hits.astype(np.float32), shift, axis=1) for shift in (-1, 0, 1)])
+    either = spread((np.array(rows) >= SPLICE_RATIO) | (np.array(jumps) >= SPLICE_CLICK))
+    counts = either.sum(axis=0)
+    counts = counts + 0.5 * spread(np.array(jumps) >= SPLICE_CLICK).sum(axis=0) / max(1, len(rows))
+    best = int(np.argmax(counts))
+    usual = float(np.median(either.sum(axis=0)))
+    lined_up = int(either.sum(axis=0)[best])
+    if lined_up < max(3.0, usual + 2 * math.sqrt(max(usual, 1.0)), 0.5 * len(rows)):
+        return 0.0, {'checked': len(rows), 'lined_up': lined_up, 'usual': round(usual, 1), 'found': False}
+    return round(float(offsets[best]), 3), {'checked': len(rows), 'lined_up': lined_up,
+                                            'usual': round(usual, 1), 'found': True}
+
+
+def sound_spliced_jumps(weak, samples, rate, fps, *, keyframes=(), taken_sec=(), effects_sec=()):
+    """Weak picture changes (``weak_picture_changes``) where the sound shows a splice: jump cuts.
+
+    ``keyframes`` are frame numbers of encoder keyframes, ``taken_sec`` times of cuts and flashes already
+    found, ``effects_sec`` times of added sound effects (their start is a jump in the sound too)."""
+    gap = FLASH_GAP_SEC
+    candidates = [item for item in weak
+                  if not any(abs(item[0] / fps - other) <= gap for other in taken_sec)]
+    keys = set(int(frame) for frame in keyframes)
+    at_keys = [ratio for frame, ratio, _ in candidates if any(abs(frame - key) <= 1 for key in keys)]
+    key_need = max(SPLICE_KEYFRAME_PICTURE, SPLICE_KEYFRAME_OVER * float(np.median(at_keys))) if len(at_keys) >= 3 \
+        else SPLICE_KEYFRAME_PICTURE
+    # Keyframes redraw the picture whatever the sound does, so they say nothing about the sound delay.
+    delay, delay_note = sound_delay(samples, rate, [frame / fps for frame, _, _ in candidates
+                                                    if not any(abs(frame - key) <= 1 for key in keys)])
+    jumps = []
+    for frame, ratio, cells in candidates:
+        time_sec = frame / fps
+        if any(abs(time_sec + delay - other) <= 0.1 for other in effects_sec):
+            continue
+        if sound_level_db(samples, rate, time_sec + delay) < SPLICE_QUIETEST_DB:
+            continue
+        profile = splice_profile(samples, rate, time_sec + delay, 0.0015)
+        if profile is None:
+            continue
+        _, ratios, clicks = profile
+        spectral, click = float(ratios.max()), float(clicks.max())
+        at_key = any(abs(frame - key) <= 1 for key in keys)
+        if at_key and ratio < key_need:
+            continue
+        if spectral < SPLICE_RATIO and click < SPLICE_CLICK:
+            continue
+        if jumps and frame - jumps[-1]['frame'] <= gap * fps:
+            continue
+        jumps.append({'frame': frame, 'time_sec': round(time_sec, 3), 'kind': 'jump', 'basis': 'sound_splice',
+                      'picture_ratio': ratio, 'cells': cells, 'sound_change': round(spectral, 2),
+                      'sound_jump': round(click, 2), 'at_keyframe': at_key})
+    return jumps, {'sound_delay_sec': delay, 'delay_check': delay_note, 'weak_changes': len(candidates),
+                   'keyframe_picture_needed': round(key_need, 2)}
 
 
 def luma_fades(luma, fps, cuts, *, dark=16.0, bright=240.0, max_sec=2.0):

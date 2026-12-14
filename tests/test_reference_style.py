@@ -146,6 +146,126 @@ class StillCameraJumpTests(unittest.TestCase):
         self.assertEqual(self.run_frames(popped)['cuts'], [])
 
 
+def breathing_subject(background, level, step):
+    """A still picture with a small subject whose brightness drifts slowly (a person who hardly moves)."""
+    picture = background.astype(np.float32)
+    subject = scene(11)[10:30, 10:40].astype(np.float32) // 2 + 100 + level     # inside one grid cell
+    picture[46:66, 84:114] = subject
+    noise = np.random.RandomState(step).randint(-1, 2, picture.shape)
+    return np.clip(np.round(picture) + noise, 0, 255).astype(np.uint8)
+
+
+def voiced_sound(seconds, seed=0, rate=rs.SOUND_RATE):
+    """Speech-like sound: syllables of a voice with a gliding pitch and changing vowel colour, short gaps."""
+    random = np.random.RandomState(seed)
+    samples = np.zeros(int(seconds * rate))
+    position = 0
+    while position < len(samples):
+        length = int(random.uniform(0.15, 0.3) * rate)
+        pitch = random.uniform(100, 180) * np.linspace(1, random.uniform(0.85, 1.15), length)
+        phase = 2 * np.pi * np.cumsum(pitch) / rate
+        formants = (random.uniform(300, 900), random.uniform(1000, 2200))
+        voice = sum(np.sin(h * phase) / (1 + ((pitch * h - formants[0]) / 100) ** 2)
+                    + 0.5 * np.sin(h * phase) / (1 + ((pitch * h - formants[1]) / 150) ** 2) for h in range(1, 30))
+        voice *= np.minimum(1, np.minimum(np.arange(length), length - np.arange(length)) / (0.02 * rate))
+        end = min(len(samples), position + length)
+        samples[position:end] += 0.2 * voice[:end - position] / (np.abs(voice).max() + 1e-9)
+        position = end + int(random.uniform(0.0, 0.04) * rate)
+    samples += random.randn(len(samples)) * 10 ** (-60 / 20)
+    return samples.astype(np.float32)
+
+
+class SoundSplicedJumpTests(unittest.TestCase):
+    """Jump cuts that barely change the picture, confirmed by a splice in the sound (C18)."""
+
+    fps = 30
+
+    def footage(self, cuts, removed=24, seconds=8, delay_sec=0.0, seed=0):
+        """Picture and sound with ``removed`` frames cut out after each frame in ``cuts`` (both cut together)."""
+        back = scene(5)
+        total = seconds * self.fps + removed * len(cuts)
+        kept = [index for index in range(total)
+                if not any(cut + offset <= index < cut + offset + removed
+                           for offset, cut in ((position * removed, cut) for position, cut in enumerate(cuts)))]
+        frames = [breathing_subject(back, 0.2 * index, position) for position, index in enumerate(kept)]
+        source = voiced_sound(total / self.fps + 1, seed)
+        edge = lambda index: int(round(index * rs.SOUND_RATE / self.fps))
+        sound = np.concatenate([source[edge(index):edge(index + 1)] for index in kept])
+        if delay_sec:
+            sound = np.concatenate([np.zeros(int(delay_sec * rs.SOUND_RATE), np.float32), sound])
+        return frames, sound
+
+    def measure(self, frames, sound, keyframes=()):
+        detector = rs.CutDetector(self.fps)
+        for frame in frames:
+            detector.push(frame)
+        result = detector.finish()
+        jumps, note = rs.sound_spliced_jumps(result['weak_changes'], sound, rs.SOUND_RATE, self.fps,
+                                             keyframes=keyframes)
+        return result, jumps, note
+
+    def test_small_picture_change_with_a_sound_splice_is_a_jump_cut(self):
+        frames, sound = self.footage([90])
+        result, jumps, _ = self.measure(frames, sound)
+        self.assertEqual(result['cuts'], [])                          # too small for the picture tests alone
+        self.assertEqual([(jump['time_sec'], jump['kind'], jump['basis']) for jump in jumps], [(3.0, 'jump', 'sound_splice')])
+        # The same picture with sound that runs on unbroken: not a cut.
+        _, unbroken = self.footage([], seconds=9)
+        self.assertEqual(self.measure(frames, unbroken[:len(sound)])[1], [])
+        # Silence around the boundary cannot show a splice.
+        quiet = sound * 0.001
+        self.assertEqual(self.measure(frames, quiet)[1], [])
+        # An encoder keyframe on that frame needs a clearly larger picture change.
+        weak = [(90, 3.0, [10])]
+        self.assertEqual(len(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps)[0]), 1)
+        self.assertEqual(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps, keyframes=[90])[0], [])
+        stronger = [(90, 5.0, [10])]
+        self.assertEqual(len(rs.sound_spliced_jumps(stronger, sound, rs.SOUND_RATE, self.fps, keyframes=[90])[0]), 1)
+        # Next to a cut already found, or at an added sound effect, it is not counted again.
+        self.assertEqual(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps, taken_sec=[3.1])[0], [])
+        self.assertEqual(rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps, effects_sec=[3.05])[0], [])
+
+    def test_the_sound_delay_is_found_from_all_changes(self):
+        frames, sound = self.footage([60, 120, 180, 240, 300], seconds=12, delay_sec=0.02)
+        _, jumps, note = self.measure(frames, sound)
+        self.assertAlmostEqual(note['sound_delay_sec'], 0.02, delta=0.006)
+        self.assertEqual([jump['time_sec'] for jump in jumps], [2.0, 4.0, 6.0, 8.0, 10.0])
+        # Without enough changes the delay is not estimated, and a delayed splice is missed rather than guessed.
+        self.assertEqual(rs.sound_delay(sound, rs.SOUND_RATE, [2.0])[0], 0.0)
+
+
+class SoundSplicedWorkerTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('shutil').which('ffmpeg'), 'FFmpeg needed')
+    def test_worker_adds_sound_spliced_jump_cuts_from_a_real_file(self):
+        from backend import reference_style_worker as worker
+        frames, sound = SoundSplicedJumpTests().footage([60, 120, 180, 240, 300], seconds=12)
+        with tempfile.TemporaryDirectory() as folder:
+            wav, video = Path(folder) / 'sound.wav', Path(folder) / 'video.mp4'
+            import wave
+            with wave.open(str(wav), 'wb') as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(rs.SOUND_RATE)
+                handle.writeframes((np.clip(sound, -1, 1) * 32767).astype('<i2').tobytes())
+            encode = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', '160x90',
+                                       '-r', '30', '-i', '-', '-i', str(wav), '-c:v', 'libx264', '-crf', '18',
+                                       '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-shortest', str(video)],
+                                      stdin=subprocess.PIPE)
+            encode.communicate(b''.join(frame.tobytes() for frame in frames))
+            self.assertEqual(encode.returncode, 0)
+            keys = worker.keyframes('ffmpeg', video, 30.0)
+            self.assertEqual(keys[0], 0)
+            with patch.object(worker, 'progress', lambda message: None):
+                result = worker.analyze({'ffmpeg': 'ffmpeg', 'video': str(video), 'width': 160, 'height': 90,
+                                         'frame_rate': 30.0, 'duration_sec': len(frames) / 30, 'has_audio': True,
+                                         'ocr': {'enabled': False}, 'sound': {'enabled': False}})
+        spliced = [event['time_sec'] for event in result['cuts']['events'] if event.get('basis') == 'sound_splice']
+        self.assertGreaterEqual(len(spliced), 4)                       # AAC smears the splice a little
+        self.assertTrue(all(any(abs(time - cut) <= 0.04 for cut in (2, 4, 6, 8, 10)) for time in spliced))
+        self.assertEqual(result['sound_splices']['found'], len(spliced))
+        self.assertEqual(result['cuts']['kinds'].get('jump'), len(spliced))
+
+
 class ReadingTests(unittest.TestCase):
     def test_boxes_decoding_lines_and_blocks(self):
         mask = np.zeros((20, 40), bool)

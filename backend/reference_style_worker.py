@@ -443,11 +443,26 @@ def _windows(ffmpeg, video, track, starts, length_sec=1.0, rate=48000):
     return windows
 
 
-def sound_pass(request):
+def keyframes(ffmpeg, video, fps):
+    """Frame numbers (at ``fps``) of the encoder's keyframes; only keyframes are decoded."""
+    import re
+    command = [ffmpeg, '-hide_banner', '-nostdin', '-skip_frame', 'nokey', '-i', str(video), '-map', '0:v:0',
+               '-an', '-sn', '-vf', 'showinfo', '-fps_mode', 'passthrough', '-f', 'null', '-']
+    result = subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    times = [float(value) for value in re.findall(r'pts_time:\s*(-?[0-9.]+)', result.stderr.decode('utf-8', 'replace'))]
+    if result.returncode or not times:
+        return None
+    first = times[0]
+    return sorted({int(round((time - first) * fps)) for time in times})
+
+
+def sound_pass(request, samples=None):
     """Sudden sounds, the ones that stand out as added effects and, with the sound model, what each resembles."""
     sound = request.get('sound') or {}
     track = int(request.get('audio_track_index') or 0)
-    samples = _audio(request['ffmpeg'], request['video'], track, rs.SOUND_RATE)
+    if samples is None:
+        samples = _audio(request['ffmpeg'], request['video'], track, rs.SOUND_RATE)
     flux, level = rs.onset_strength(samples)
     onsets = rs.find_onsets(flux, level)
     candidates = rs.effect_candidates(onsets)[:MAX_SCORED_ONSETS]
@@ -511,17 +526,30 @@ def analyze(request):
         entrance_pass(request, tracks, (width, height))
         timings['entrance_sec'] = round(time.time() - mark, 1)
     cuts = cut_result['cuts']
-    cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
     effects = None
     onsets, level = [], None
+    spliced = None
     if request.get('has_audio'):
         mark = time.time()
-        onsets, candidates, rankings, level = sound_pass(request)
+        samples = _audio(request['ffmpeg'], request['video'], int(request.get('audio_track_index') or 0), rs.SOUND_RATE)
+        onsets, candidates, rankings, level = sound_pass(request, samples)
+        weak = cut_result.get('weak_changes') or []
+        if weak:
+            keys = keyframes(request['ffmpeg'], request['video'], fps)
+            taken = [cut['time_sec'] for cut in cuts] + [flash['time_sec'] for flash in cut_result['flashes']]
+            jumps, spliced = rs.sound_spliced_jumps(weak, samples, rs.SOUND_RATE, fps, keyframes=keys or (),
+                                                    taken_sec=taken, effects_sec=[item['time_sec'] for item in candidates])
+            spliced = {**spliced, 'found': len(jumps), 'keyframes_known': keys is not None}
+            cuts = sorted(cuts + jumps, key=lambda cut: cut['time_sec'])
+            progress(f'화면이 조금만 바뀐 곳 {len(weak)}곳 중 소리가 이어 붙은 점프 컷 {len(jumps)}곳')
+        del samples
+        timings['sound_sec'] = round(time.time() - mark, 1)
+    cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
+    if request.get('has_audio'):
         starts = [track['start_sec'] for track in tracks]
         effects = rs.sound_effects(candidates, rankings, transcript, cut_times, starts)
         if rankings is None:
             limitations.append('소리 모델 없이 측정해 효과음 종류는 고르지 않았습니다(위치만 셌습니다).')
-        timings['sound_sec'] = round(time.time() - mark, 1)
     captions = rs.caption_summary(tracks, duration, width, height, transcript)
     if tracks and (request.get('fonts') or {}).get('enabled', True):
         mark = time.time()
@@ -546,8 +574,10 @@ def analyze(request):
         limitations.append('음성 인식 결과가 없어 말 자막과 다른 자막을 나누지 못했습니다.')
     limitations += [
         '컷은 화면이 한 프레임에 크게 바뀐 곳입니다. 움직임이 큰 장면의 점프 컷은 놓칠 수 있고, 빠른 동작이 컷으로 잡힐 수 있습니다. '
-        '카메라가 고정된 화면에서는 인물·아바타처럼 일부만 한 프레임에 크게 바뀐 곳도 점프 컷으로 찾지만(자막 자리는 빼고 봄), '
-        '컷 앞뒤 화면이 거의 같은 점프 컷(가만히 있던 사람)은 찾지 못해 컷 수가 실제보다 적게 나올 수 있습니다.',
+        '카메라가 고정된 화면에서는 인물·아바타처럼 일부만 한 프레임에 크게 바뀐 곳도 점프 컷으로 찾고(자막 자리는 빼고 봄), '
+        '화면이 아주 조금만 바뀐 곳은 같은 순간 소리가 이어 붙은 흔적(앞뒤 소리가 갑자기 달라짐)이 있을 때만 점프 컷으로 셉니다. '
+        '컷 앞뒤 화면이 전혀 바뀌지 않은 점프 컷, 소리가 조용한 곳(-45dB 아래)이나 겹쳐 이어 붙인(크로스페이드) 곳의 점프 컷은 '
+        '찾지 못해 컷 수가 실제보다 적게 나올 수 있습니다.',
         '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과는 1초 넘게 나온 자막 '
         '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
         '내려오기·페이드·타자(한 글자씩)·없음으로 나눴습니다. 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'
@@ -568,6 +598,7 @@ def analyze(request):
         'captions': {**captions,
                      'events': [{key: track.get(key) for key in ('start_sec', 'end_sec', 'text', 'box', 'look', 'speech_share',
                                                                'speech_offset_sec', 'score', 'entrance')} for track in tracks][:600]},
+        'sound_splices': spliced,
         'speech': rs.speech_summary(transcript, cut_times, level, rs.ONSET_HOP / rs.SOUND_RATE if level is not None else None),
         'sound_effects': {**(rs.effect_summary(effects, duration) or {}), 'sudden_sounds': len(onsets),
                           'events': (effects or [])[:300]} if request.get('has_audio') else None,
