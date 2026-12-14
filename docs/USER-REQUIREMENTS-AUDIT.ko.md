@@ -143,6 +143,7 @@
 - **C10 GitHub에서 Windows 실행 파일 빌드** — `실제 빌드 확인(GitHub Windows 러너)` (2026-12-03). 사용자 PC 대신 GitHub Actions의 windows-latest에서 기존 `scripts/package-windows.cjs`로 빌드한다(`.github/workflows/windows-build.yml`). 작업 브랜치에 올린 마지막 커밋 메시지에 `[win-build]`가 있을 때만 돌고(태그 올리기는 이 작업 환경에서 HTTP 403으로 막힘), 다른 올리기는 건너뛴다. 서명·릴리스·공개는 하지 않고 main과 상관없다.
   - **확인** — 커밋 a798205로 돈 실행(2분): Python 3.12.10·PyInstaller 6.22.3로 `aicut-runtime.exe`를 만들고 Electron 앱 폴더 `AICUT-win32-x64`(install.cmd 포함)를 만들었다. 만든 `aicut-runtime.exe`를 임시 DB로 한 번 띄워 `/api/health`가 `ok`로 답하고 멈추는 것을 확인했다(`scripts/ci_runtime_check.py`). Windows에서 JS 검사 146개 통과. 앱 폴더는 실행 결과물(아티팩트, 압축 약 192MB)로 2026-12-16까지 받을 수 있다.
   - **다시 빌드 (2026-12-14)** — C18~C22를 넣은 커밋 3c79f1f로 돈 실행(약 2분)도 성공했다: 같은 Python 3.12.10·PyInstaller 6.22.3, `aicut-runtime.exe`의 `/api/health`가 `ok`, Windows에서 JS 검사 153개 통과. 앱 폴더 아티팩트(압축 약 192MB)는 2026-12-28까지 받을 수 있다. C20의 형태소 분석기(kiwipiepy)는 앱 실행 파일에 들어가지 않는다.
+  - **다시 빌드 (2026-12-14, C23~C25)** — C23~C25를 넣은 커밋 ccec4cc로 돈 실행(GitHub 실행 번호 49241682939)도 성공했다: `aicut-runtime.exe`의 `/api/health`가 `ok`, Windows에서 JS 검사 154개 통과. 앱 폴더 아티팩트(압축 약 192MB)는 2026-12-28까지 받을 수 있다.
   - **확인하지 못한 것** — 러너에서 앱 화면(Electron)을 띄운 확인(앱의 기존 자가 점검은 FFmpeg와 GPU가 있어야 통과), 파이썬 검사의 Windows 실행, 사용자 PC에서 설치·실행, 실제 영상 편집.
 
 - **C6 화면 자막(리액션·설명 글자) 새 편집에 넣기** — `코드 완료(자동 검사까지)` (2026-12-02 대화 세션). 완성 영상에서 말과 맞지 않는 자막(C2 '그 밖의 자막')을 잰 값으로, 새 편집에도 그런 화면 자막을 넣는다.
