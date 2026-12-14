@@ -235,5 +235,7 @@ export function screenCaptionPlanHtml(plan, escape = plain) {
   return `<div class="output-path-label">화면 자막(학습한 리액션·설명 글자)</div>${items.map(item =>
     `<p><b>원본 ${number(item.source_start_sec, 1)}초 · ${escape(kinds[item.kind] || item.kind)}</b> “${escape(item.text)}”<br>${escape(item.reason)}</p>`).join('')}${
     refused.length ? `<p>넣지 않은 화면 자막 ${refused.length}개: ${refused.map(item =>
-      `“${escape(item.text || '')}”(${escape(item.why || '')})`).join(', ')}</p>` : ''}`;
+      `“${escape(item.text || '')}”(${escape(item.why || '')})`).join(', ')}</p>` : ''}${
+    plan?.screen_captions_name_check === 'titles_only'
+      ? '<p>AI 실행 환경에 형태소 분석기(kiwipiepy)가 없어, 호칭이 붙은 이름(민수님, 지은 언니)만 걸렀습니다. 호칭 없이 쓴 이름은 거르지 못했습니다.</p>' : ''}`;
 }

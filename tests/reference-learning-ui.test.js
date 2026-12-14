@@ -219,3 +219,12 @@ test('font candidates are offered per caption group and a confirmed one goes wit
   assert.deepEqual(approvalPayload(field({'[data-reference-part]': cuts, '[data-reference-font]': fonts, 'data-reference-style': {value: 's1'}})),
     {target: {style_id: 's1'}, parts: ['cuts']});
 });
+
+test('screen captions say when only titled names could be checked', async () => {
+  const { screenCaptionPlanHtml } = await import('../src/reference-learning.js');
+  const item = {text: '헉!', kind: 'reaction', source_start_sec: 1, reason: '놀람'};
+  assert.match(screenCaptionPlanHtml({screen_captions: [item], screen_captions_name_check: 'titles_only'}),
+    /형태소 분석기\(kiwipiepy\)가 없어/);
+  assert.doesNotMatch(screenCaptionPlanHtml({screen_captions: [item], screen_captions_name_check: 'proper_nouns'}),
+    /kiwipiepy/);
+});

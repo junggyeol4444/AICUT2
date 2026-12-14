@@ -6026,6 +6026,26 @@ def _named_people(text):
     return found
 
 
+_PROPER_NOUN_TAGGER = []
+
+
+def _proper_noun_tagger():
+    """The Korean morpheme analyzer (kiwipiepy) that marks proper nouns, loaded once; None when the
+    AI Python environment does not have it (then only names written with a title are recognised)."""
+    if not _PROPER_NOUN_TAGGER:
+        try:
+            from kiwipiepy import Kiwi
+            _PROPER_NOUN_TAGGER.append(Kiwi())
+        except Exception:  # not installed, or its model files are missing or broken
+            _PROPER_NOUN_TAGGER.append(None)
+    return _PROPER_NOUN_TAGGER[0]
+
+
+def _proper_nouns(text, tagger):
+    """Proper nouns (names of people, places, works) in a caption, as the analyzer reads them."""
+    return [token.form for token in tagger.tokenize(text) if token.tag == 'NNP' and len(token.form) >= 2]
+
+
 def _episode_material(evidence_cuts):
     """Everything the episode itself says or shows (all cuts), without spaces, for name checks."""
     parts = []
@@ -6062,6 +6082,12 @@ def _screen_caption_problem(item, evidence_cuts, setting, chosen, material=None)
     for name, written in _named_people(text):
         if name not in material:
             return f'이 영상의 대사·화면 설명에 없는 사람 이름·호칭(“{written}”)'
+    # A name written without a title ('민수 등장') is found by the morpheme analyzer, when installed.
+    tagger = _proper_noun_tagger()
+    if tagger is not None:
+        for name in _proper_nouns(text, tagger):
+            if ''.join(name.split()) not in material:
+                return f'이 영상의 대사·화면 설명에 없는 이름(“{name}”)'
     moment = float(anchors[item['anchor_index']]['source_start_sec'])
     gap = float(setting.get('min_gap_sec') or 0)
     if any(abs(value['source_start_sec'] - moment) < gap for value in chosen):
@@ -6098,8 +6124,8 @@ def screen_caption_choices(items, evidence_cuts, setting):
     Text is checked against the cut's own evidence (its dialogue and the descriptions of its sampled
     frames): every number and Latin word must appear there as a word, and an explanation must share at
     least one word with it. A reaction (an exclamation) has no numbers. A person named with a title or
-    kinship word ('민수님', '지은 언니') must be named somewhere in the episode's own dialogue or picture
-    descriptions. Text and reason are Korean (a
+    kinship word ('민수님', '지은 언니'), and any proper noun the Korean morpheme analyzer finds when it is
+    installed ('민수 등장'), must be named somewhere in the episode's own dialogue or picture descriptions. Text and reason are Korean (a
     small model was seen writing its reason in Chinese). Two captions are at least
     ``setting['min_gap_sec']`` apart. A caption that fails is left out and listed, instead of failing
     the whole effect plan: it is an optional addition the planner writes freely, so a refused one must
@@ -6661,6 +6687,9 @@ Referencing a planned effect is not evidence of successful rendering or aestheti
                         cue['with_screen_caption'] = paired
             if refused:
                 plan['screen_captions_refused']=refused
+            if written or refused:
+                plan['screen_captions_name_check']=('proper_nouns' if _proper_noun_tagger() is not None
+                                                     else 'titles_only')
             joined=[]
             for item in (decision.get('cross_transitions', []) if cross_setting else []):
                 if (not isinstance(item,dict) or type(item.get('after_cut')) is not int
