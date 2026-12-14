@@ -577,7 +577,10 @@ def analyze(request):
                                                     taken_sec=taken, effects_sec=[item['time_sec'] for item in candidates])
             spliced = {**spliced, 'found': len(jumps), 'keyframes_known': keys is not None}
             cuts = sorted(cuts + jumps, key=lambda cut: cut['time_sec'])
-            progress(f'화면이 조금만 바뀐 곳 {len(weak)}곳 중 소리가 이어 붙은 점프 컷 {len(jumps)}곳')
+            if spliced.get('skipped') == 'not_above_chance':
+                progress(f'화면이 조금만 바뀐 곳 {len(weak)}곳이 소리 변화와 우연보다 많이 겹치지 않아 소리로 찾은 점프 컷은 넣지 않음')
+            else:
+                progress(f'화면이 조금만 바뀐 곳 {len(weak)}곳 중 소리가 이어 붙은 점프 컷 {len(jumps)}곳')
         del samples
         timings['sound_sec'] = round(time.time() - mark, 1)
     cut_times = sorted([cut['time_sec'] for cut in cuts] + [item['time_sec'] for item in cut_result['gradual']])
@@ -614,7 +617,8 @@ def analyze(request):
         '화면이 아주 조금만 바뀐 곳은 같은 순간 소리가 이어 붙은 흔적(앞뒤 소리가 갑자기 달라지거나, 짧게 겹쳐 넘어가기 '
         '전후 소리가 크게 다름)이 있을 때만 점프 컷으로 셉니다. 컷 앞뒤 화면이 전혀 바뀌지 않은 점프 컷, 소리가 조용한 곳'
         '(-45dB 아래)의 점프 컷은 찾지 못하고, 소리를 겹쳐 이어 붙인(크로스페이드) 점프 컷은 일부만 찾아 컷 수가 실제보다 '
-        '적게 나올 수 있습니다.',
+        '적게 나올 수 있습니다. 화면이 조금만 바뀐 곳이 많은데 소리 변화와 우연 이상으로 겹치지 않으면(같은 프레임이 반복되는 '
+        '낮은 프레임 영상, 화면과 효과음이 함께 움직이는 애니메이션 등) 소리로 찾은 점프 컷은 하나도 넣지 않습니다.',
         '자막은 초당 %.1f장을 읽어 찾고 나온·사라진 시각은 그 사이 화면 변화로 맞췄습니다. 등장 효과는 1초 넘게 나온 자막 '
         '%d개까지 원래 프레임 속도로 읽어, 자리를 잡은 자막의 테두리 모양을 앞 프레임에서 찾아 팝(커지며 나옴)·올라오기·'
         '내려오기·페이드·타자(한 글자씩)·없음으로 나눴습니다. 아주 작게 시작하는 팝은 길이를 짧게 잴 수 있습니다.'

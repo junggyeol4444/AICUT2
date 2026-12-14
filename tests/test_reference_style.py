@@ -261,6 +261,50 @@ class SoundSplicedJumpTests(unittest.TestCase):
         self.assertEqual(rs.sound_delay(sound, rs.SOUND_RATE, [2.0])[0], 0.0)
 
 
+class RepeatedFramesAndChanceTests(unittest.TestCase):
+    """C26: low frame-rate footage in a faster file, and sound that meets picture changes by chance."""
+
+    fps = 30
+    measure = SoundSplicedJumpTests.measure
+
+    def test_low_frame_rate_footage_in_a_faster_file_is_not_a_run_of_jump_cuts(self):
+        back = scene(5)
+        # 10 fps pictures, each shown for three frames of a 30 fps file; the sound runs on unbroken.
+        pictures = [breathing_subject(back, 0.6 * index, index) for index in range(120)]
+        frames = [pictures[index // 3] for index in range(360)]
+        sound = voiced_sound(13, 3)[:12 * rs.SOUND_RATE]
+        result, jumps, _ = self.measure(frames, sound)
+        self.assertEqual(result['weak_changes'], [])
+        self.assertEqual(jumps, [])
+        # The old comparison with the frames right next to a change took every picture change.
+        with patch.object(rs, 'WEAK_REPEAT_SHARE', 0.0):
+            self.assertGreater(len(self.measure(frames, sound)[0]['weak_changes']), 100)
+        # A jump cut in such footage (12 pictures cut out, picture and sound together) is still found.
+        kept = list(range(60)) + list(range(72, 132))
+        source = voiced_sound(14, 4)
+        edge = lambda picture: int(round(picture * 3 * rs.SOUND_RATE / self.fps))
+        pictures = [breathing_subject(back, 0.6 * index, index) for index in range(132)]
+        frames = [pictures[kept[index // 3]] for index in range(360)]
+        cut_sound = np.concatenate([source[edge(picture):edge(picture + 1)] for picture in kept])
+        _, jumps, _ = self.measure(frames, cut_sound)
+        self.assertEqual([jump['time_sec'] for jump in jumps], [6.0])
+
+    def test_changes_that_meet_the_sound_no_more_than_by_chance_are_not_cuts(self):
+        sound = voiced_sound(30, 5)
+        # Forty weak picture changes spread over unbroken speech: some meet a sound change by chance.
+        weak = [(frame, 3.0, [10]) for frame in range(45, 870, 20)]
+        with patch.object(rs, 'SPLICE_CHANCE_SPREAD', -100.0):
+            chance_passes = rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps)[0]
+        self.assertGreater(len(chance_passes), 0)
+        jumps, note = rs.sound_spliced_jumps(weak, sound, rs.SOUND_RATE, self.fps)
+        self.assertEqual(jumps, [])
+        self.assertEqual(note['skipped'], 'not_above_chance')
+        self.assertGreaterEqual(note['chance_check']['boundaries'], 40)     # away from the 41 changes
+        self.assertFalse(note['chance_check']['delay_lined_up'])
+        share, tested = rs.chance_pass_rate(sound, rs.SOUND_RATE, self.fps, [])
+        self.assertTrue(0 < share < 1 and tested > 100)
+
+
 class SoundSplicedWorkerTests(unittest.TestCase):
     @unittest.skipUnless(__import__('shutil').which('ffmpeg'), 'FFmpeg needed')
     def test_worker_adds_sound_spliced_jump_cuts_from_a_real_file(self):

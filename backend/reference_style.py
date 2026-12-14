@@ -352,6 +352,8 @@ class CutDetector:
 # speech and a rendered figure with cuts made at frame boundaries (2026-12-14, see the audit document),
 # not on real broadcasts.
 WEAK_WINDOW_SEC = 0.5          # the motion level a frame is compared with: frames this far before and after
+WEAK_REPEAT_SHARE = 0.3        # a frame changing less than this share of the usual larger change around it
+                               # is a repeated picture and is passed over (C26)
 WEAK_RATIO = 2.2               # a cell changing this many times its own motion level and its neighbours
 WEAK_FLOOR = 0.3               # motion levels below this count as this (sensor noise in a still picture)
 WEAK_MIN_DIFFERENCE = 0.8      # ... and at least this mean absolute difference (0-255) inside the cell
@@ -365,6 +367,10 @@ SPLICE_KEYFRAME_OVER = 1.5     # ... and this many times the usual change at thi
 SPLICE_QUIETEST_DB = -45.0     # sound quieter than this around the boundary cannot show a splice
 SPLICE_OFFSET_SEC = 0.06       # the file's sound delay is looked for within this much either way
 SPLICE_MIN_FOR_OFFSET = 4      # fewer weak picture changes than this: the delay is taken as zero
+SPLICE_CHANCE_BOUNDARIES = 200 # ordinary frame boundaries tested for how often the sound passes by chance (C26)
+SPLICE_CHANCE_SPREAD = 3.0     # weak changes must pass this many standard deviations (and one) above chance;
+                               # at 2, Big Buck Bunny (no jump cuts, sound effects on the picture's events)
+                               # still got 11 sound-only cuts (12 passes, 11.4 needed)
 # Sound joined with a short crossfade (C25) has no instant splice: the old sound fades out while the new one
 # fades in. Comparing the sound just before the fade with the sound just after it (windows this far apart)
 # still shows the change, measured against the usual change over the same gap 5-30 ms beyond the fade.
@@ -376,33 +382,59 @@ def weak_picture_changes(cell_differences, used_cells, fps, *, skip_frames=()):
     """One-frame changes inside grid cells too small for the cut tests, as (frame, ratio, cells).
 
     ``cell_differences`` holds per frame the mean absolute difference of each grid cell from the frame
-    before (``CutDetector.cell_differences``); ``used_cells`` marks cells outside caption areas."""
+    before (``CutDetector.cell_differences``); ``used_cells`` marks cells outside caption areas.
+
+    Repeated frames are passed over. Footage of a lower frame rate in a faster file shows each picture
+    for a few frames, so the frames right next to an ordinary picture change are repeats that change
+    almost nothing: on a 10 fps recording in a 30 fps file all 858 ordinary changes of 173 s were taken
+    for weak changes, and the sound test then called 67 of them jump cuts where there were none (C26,
+    2026-12-14). A frame whose largest cell change is under ``WEAK_REPEAT_SHARE`` of the usual larger
+    change around it (the 80th percentile within ``WEAK_WINDOW_SEC``) counts as a repeat; a change is
+    compared with the nearest frames before and after that are not repeats, and with the motion level
+    of such frames around it. Where there are none nearby (a still picture) it is compared with the
+    frames right next to it, as before."""
     cells = np.asarray(cell_differences, dtype=np.float32)
     used = np.asarray(used_cells, dtype=bool)
     if cells.ndim != 2 or len(cells) < 5 or not used.any():
         return []
     reach = max(2, int(round(WEAK_WINDOW_SEC * fps)))
+    peak = cells[:, used].max(axis=1)
+    usual = np.percentile(np.lib.stride_tricks.sliding_window_view(np.pad(peak, reach, mode='edge'), 2 * reach + 1),
+                          80, axis=1)
+    changing = peak >= WEAK_REPEAT_SHARE * usual
+    changing[0] = False                                  # the first frame has nothing before it
+    order = np.flatnonzero(changing)
     skip = set(int(frame) for frame in skip_frames)
     found = []
-    padded = np.pad(cells, ((reach, reach), (0, 0)), mode='edge')
-    for start in range(1, len(cells) - 1, 4096):
-        stop = min(len(cells) - 1, start + 4096)
-        # Frames reach before and after, without the frame itself and its direct neighbours.
-        windows = np.lib.stride_tricks.sliding_window_view(padded[start:stop + 2 * reach], 2 * reach + 1, axis=0)
-        mask = np.ones(2 * reach + 1, dtype=bool)
-        mask[reach - 1:reach + 2] = False
-        level = np.median(windows[:, :, mask], axis=2)
-        current = cells[start:stop]
-        neighbours = np.maximum(cells[start - 1:stop - 1], cells[start + 1:stop + 1])
-        ratio = np.minimum(current / np.maximum(level, WEAK_FLOOR), current / np.maximum(neighbours, WEAK_FLOOR))
-        ratio[:, ~used] = 0
+    for position, frame in enumerate(order):
+        frame = int(frame)
+        if frame >= len(cells) - 1 or frame in skip:
+            continue
+        current = cells[frame]
+        if not ((current >= WEAK_MIN_DIFFERENCE) & used).any():
+            continue
+        before = int(order[position - 1]) if position > 0 else -1
+        after = int(order[position + 1]) if position + 1 < len(order) else len(cells)
+        if before < frame - reach or after > frame + reach:
+            before, after = frame - 1, frame + 1          # a still picture: the frames right next to it
+        neighbours = np.maximum(cells[before], cells[after])
+        ratio = current / np.maximum(neighbours, WEAK_FLOOR)
+        ratio[~used] = 0
         ratio[current < WEAK_MIN_DIFFERENCE] = 0
-        best = ratio.max(axis=1)
-        for offset in np.flatnonzero(best >= WEAK_RATIO):
-            frame = start + int(offset)
-            if frame in skip:
-                continue
-            found.append((frame, round(float(best[offset]), 2), [int(cell) for cell in np.flatnonzero(ratio[offset] >= WEAK_RATIO)]))
+        if ratio.max() < WEAK_RATIO:
+            continue
+        window = [index for index in range(max(1, frame - reach), min(len(cells), frame + reach + 1))
+                  if index not in (before, frame, after) and changing[index]]
+        if len(window) < 3:
+            window = [index for index in range(max(1, frame - reach), min(len(cells), frame + reach + 1))
+                      if abs(index - frame) > 1]
+        level = np.median(cells[window], axis=0)
+        ratio = np.minimum(ratio, current / np.maximum(level, WEAK_FLOOR))
+        ratio[~used] = 0
+        ratio[current < WEAK_MIN_DIFFERENCE] = 0
+        best = float(ratio.max())
+        if best >= WEAK_RATIO:
+            found.append((frame, round(best, 2), [int(cell) for cell in np.flatnonzero(ratio >= WEAK_RATIO)]))
     return found
 
 
@@ -507,11 +539,57 @@ def sound_delay(samples, rate, times):
                                             'usual': round(usual, 1), 'found': True}
 
 
+def sound_splice_test(samples, rate, time_sec):
+    """The sound test at one boundary (C18 instant splice, else C25 crossfade): (spectral change,
+    waveform jump, crossfade change or None, passed), or None where the sound is quieter than
+    ``SPLICE_QUIETEST_DB`` or too near its ends to tell."""
+    if sound_level_db(samples, rate, time_sec) < SPLICE_QUIETEST_DB:
+        return None
+    profile = splice_profile(samples, rate, time_sec, 0.0015)
+    if profile is None:
+        return None
+    _, ratios, clicks = profile
+    spectral, click = float(ratios.max()), float(clicks.max())
+    if spectral >= SPLICE_RATIO or click >= SPLICE_CLICK:
+        return spectral, click, None, True
+    faded = crossfade_change(samples, rate, time_sec, 0.001)
+    return spectral, click, faded, faded is not None and faded >= SPLICE_FADE_RATIO
+
+
+def chance_pass_rate(samples, rate, fps, avoid_sec, delay=0.0, count=SPLICE_CHANCE_BOUNDARIES):
+    """How often this file's sound passes ``sound_splice_test`` at ordinary frame boundaries, spread over
+    the whole file and away from ``avoid_sec``: (share, boundaries tested); share None without any."""
+    frames = int(len(samples) / rate * fps)
+    avoid = np.sort(np.asarray(avoid_sec, dtype=np.float64))
+    passed = tested = 0
+    for frame in np.unique(np.linspace(int(fps), max(int(fps), frames - int(fps)), count).astype(int)):
+        time_sec = frame / fps
+        position = np.searchsorted(avoid, time_sec)
+        if any(abs(avoid[index] - time_sec) <= FLASH_GAP_SEC for index in (position - 1, position)
+               if 0 <= index < len(avoid)):
+            continue
+        result = sound_splice_test(samples, rate, time_sec + delay)
+        if result is None:
+            continue
+        tested += 1
+        passed += bool(result[3])
+    return (passed / tested if tested else None), tested
+
+
 def sound_spliced_jumps(weak, samples, rate, fps, *, keyframes=(), taken_sec=(), effects_sec=()):
     """Weak picture changes (``weak_picture_changes``) where the sound shows a splice: jump cuts.
 
     ``keyframes`` are frame numbers of encoder keyframes, ``taken_sec`` times of cuts and flashes already
-    found, ``effects_sec`` times of added sound effects (their start is a jump in the sound too)."""
+    found, ``effects_sec`` times of added sound effects (their start is a jump in the sound too).
+
+    Ordinary speech or music passes the sound test at a good share of any frame boundaries (about one
+    in five on synthetic speech, C25), so a weak picture change meeting a sound change can be chance.
+    When at least ``SPLICE_MIN_FOR_OFFSET`` weak changes are tested, they pass no more often than the
+    same file's sound passes at ordinary frame boundaries (``chance_pass_rate``; ``SPLICE_CHANCE_SPREAD``
+    standard deviations and one above it are needed) and the sound delay check found no shift at which they line
+    up with splices, they are ordinary picture changes and none is taken: on a 173 s recording with 18
+    real jump cuts 11 such passes held 1 real cut, and on Big Buck Bunny, which has none, 14 passes were
+    all false (C26, 2026-12-14)."""
     gap = FLASH_GAP_SEC
     candidates = [item for item in weak
                   if not any(abs(item[0] / fps - other) <= gap for other in taken_sec)]
@@ -522,34 +600,44 @@ def sound_spliced_jumps(weak, samples, rate, fps, *, keyframes=(), taken_sec=(),
     # Keyframes redraw the picture whatever the sound does, so they say nothing about the sound delay.
     delay, delay_note = sound_delay(samples, rate, [frame / fps for frame, _, _ in candidates
                                                     if not any(abs(frame - key) <= 1 for key in keys)])
-    jumps = []
+    note = {'sound_delay_sec': delay, 'delay_check': delay_note, 'weak_changes': len(candidates),
+            'keyframe_picture_needed': round(key_need, 2)}
+    tested = []
     for frame, ratio, cells in candidates:
         time_sec = frame / fps
         if any(abs(time_sec + delay - other) <= 0.1 for other in effects_sec):
             continue
-        if sound_level_db(samples, rate, time_sec + delay) < SPLICE_QUIETEST_DB:
-            continue
-        profile = splice_profile(samples, rate, time_sec + delay, 0.0015)
-        if profile is None:
-            continue
-        _, ratios, clicks = profile
-        spectral, click = float(ratios.max()), float(clicks.max())
-        at_key = any(abs(frame - key) <= 1 for key in keys)
+        result = sound_splice_test(samples, rate, time_sec + delay)
+        if result is not None:
+            tested.append((frame, ratio, cells, result, any(abs(frame - key) <= 1 for key in keys)))
+    ordinary = [item for item in tested if not item[4]]
+    if len(ordinary) >= SPLICE_MIN_FOR_OFFSET:
+        share, boundaries = chance_pass_rate(samples, rate, fps, [frame / fps for frame, _, _ in candidates]
+                                             + list(taken_sec), delay)
+        passed = sum(1 for item in ordinary if item[3][3])
+        if share is not None:
+            expected = len(ordinary) * share
+            needed = expected + SPLICE_CHANCE_SPREAD * math.sqrt(expected * (1 - share)) + 1
+            # The sound delay check is the other sign that the changes are splices: at one shift the
+            # changes meet splices far more often than at the other shifts (``sound_delay``).
+            lined_up = bool(delay_note and delay_note.get('found'))
+            note['chance_check'] = {'tested': len(ordinary), 'passed': passed, 'chance_share': round(share, 3),
+                                    'boundaries': boundaries, 'needed': round(needed, 1), 'delay_lined_up': lined_up}
+            if passed < needed and not lined_up:
+                return [], {**note, 'skipped': 'not_above_chance'}
+    jumps = []
+    for frame, ratio, cells, (spectral, click, faded, passed), at_key in tested:
         if at_key and ratio < key_need:
             continue
-        faded = None
-        if spectral < SPLICE_RATIO and click < SPLICE_CLICK:
-            faded = crossfade_change(samples, rate, time_sec + delay, 0.001)
-            if faded is None or faded < SPLICE_FADE_RATIO:
-                continue
+        if not passed:
+            continue
         if jumps and frame - jumps[-1]['frame'] <= gap * fps:
             continue
-        jumps.append({'frame': frame, 'time_sec': round(time_sec, 3), 'kind': 'jump', 'basis': 'sound_splice',
+        jumps.append({'frame': frame, 'time_sec': round(frame / fps, 3), 'kind': 'jump', 'basis': 'sound_splice',
                       'picture_ratio': ratio, 'cells': cells, 'sound_change': round(spectral, 2),
                       'sound_jump': round(click, 2), 'at_keyframe': at_key,
                       **({'sound_crossfade': round(faded, 2)} if faded is not None else {})})
-    return jumps, {'sound_delay_sec': delay, 'delay_check': delay_note, 'weak_changes': len(candidates),
-                   'keyframe_picture_needed': round(key_need, 2)}
+    return jumps, note
 
 
 def luma_fades(luma, fps, cuts, *, dark=16.0, bright=240.0, max_sec=2.0):
